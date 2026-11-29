@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getUnit } from "@/lib/estate";
 import PaymentQuoteView from "@/components/payment-quote-view";
 import { Quote, dbMessage, formatAmount, formatDueDate } from "@/lib/payment-plans";
+import { isDecimalString, normalizeDecimalInput } from "@/lib/decimal";
 
 // ============================================================
 // جدول الدفع للطباعة — صفحة مستقلة تُفتح من حاسبة الوحدة.
@@ -23,12 +24,16 @@ export default async function PaymentQuotePrintPage({
   if (!unit) notFound();
 
   const supabase = await createClient();
-  const price = Number(searchParams.price ?? unit.price ?? 0);
+  // السعر والخصم نصّاً إلى القاعدة (NUMERIC) — لا يمرّان برقم JS (235)
+  const priceIn = normalizeDecimalInput(String(searchParams.price ?? unit.price ?? ""));
+  const discIn = normalizeDecimalInput(String(searchParams.discount ?? "0"));
+  const price = isDecimalString(priceIn) ? priceIn : null;
+  const discount = isDecimalString(discIn) ? discIn : "0";
   const { data, error } = searchParams.plan
     ? await supabase.rpc("payment_plan_quote", {
         p_plan: searchParams.plan,
         p_base_price: price,
-        p_discount: Number(searchParams.discount ?? 0),
+        p_discount: discount,
         p_contract_date: searchParams.date || null,
       })
     : { data: null, error: { message: "لم تُحدَّد خطة الدفع" } };

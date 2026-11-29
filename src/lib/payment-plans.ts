@@ -109,6 +109,8 @@ export type QuoteRow = {
   status: string;
   exact_amount: number;
   amount: number;
+  rounding_diff?: number;  // المبلغ − الدقيق (235)
+  group_last?: boolean;    // آخر قسط في مجموعته — يحمل فرق تقريبها
   is_required: boolean;
 };
 
@@ -116,8 +118,11 @@ export type QuoteTotal = {
   type_code: string;
   type_name: string;
   count: number;
-  percentage: string; // حصّة المجموعة نصّاً
-  amount: number;
+  percentage: string; // حصّة المجموعة للعرض (9 منازل)
+  percentage_exact?: string;
+  amount: number;          // المخصَّص لها = مجموع أقساطها
+  exact_amount?: number;   // السعر × حصّتها ÷ 100
+  rounding_diff?: number;  // المخصَّص − الدقيق
 };
 
 export type Quote = {
@@ -145,6 +150,8 @@ export type Quote = {
   installments_count: number;
   remaining: number;
   rounding_adjustment: number;
+  total_percentage_exact?: string | null; // الدقيق (للتدقيق)؛ total_percentage «100» ضمن السماحية
+  tolerance?: string;
 };
 
 // ===== عرض =====

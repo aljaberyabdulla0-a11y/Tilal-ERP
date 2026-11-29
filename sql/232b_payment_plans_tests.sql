@@ -161,11 +161,16 @@ begin
 
     p := tests.pp_plan(proj, 'T-تقريب', '[{"type":"monthly_pre","pct":10,"count":3},{"type":"signing","pct":70}]');
     q := public.payment_plan_quote(p, 123456789, 0, '2027-01-10');
+    -- منذ 235: لكل مجموعة مخصَّص مقرّب وآخر قسط فيها يحمل فرقها، وآخر مجموعة تأخذ باقي السعر.
+    -- الشهري 10٪×3: دقيقه 37,037,036.7 ⇒ مخصَّصه 37,037,000 = 12,346,000 + 12,346,000 + 12,345,000
+    -- التوقيع (آخر مجموعة) = 123,456,789 − 37,037,000 = 86,419,789
     log := log || tests.pp_check(
       (q->>'total_amount')::numeric = 123456789
-      and (q->'rows'->3->>'amount')::numeric = 123456789 - 3 * 12346000
-      and (q->>'rounding_adjustment')::numeric = (q->'rows'->3->>'amount')::numeric - (q->'rows'->3->>'exact_amount')::numeric,
-      'فرق التقريب كلّه على آخر قسط في ترتيب الخطة، والمجموع = السعر بالضبط');
+      and (q->'rows'->2->>'amount')::numeric = 12345000
+      and (q->'rows'->3->>'amount')::numeric = 86419789
+      and (q->'rows'->3->>'rounding_diff')::numeric = 36.7
+      and (q->>'rounding_adjustment')::numeric = 0,
+      'فرق تقريب كل مجموعة على آخر قسط فيها، وآخر مجموعة تأخذ باقي السعر، والمجموع = السعر بالضبط');
 
     q := public.payment_plan_quote(p, 999999999999, 0, '2027-01-10');
     log := log || tests.pp_check((q->>'total_amount')::numeric = 999999999999 and (q->>'remaining')::numeric = 0,

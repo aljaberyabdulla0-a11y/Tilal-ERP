@@ -19,19 +19,18 @@ import {
 } from "@/lib/payment-plans";
 import {
   PCT_MAX_DECIMALS,
-  add,
-  cmp,
-  decFromInt,
   decimalsOf,
-  divInt,
   isDecimalString,
-  mulInt,
   normalizeDecimalInput,
-  parseDec,
-  sign,
-  sub,
   toDecString,
 } from "@/lib/decimal";
+import {
+  PCT_TOLERANCE,
+  UNIT_DISPLAY_DECIMALS,
+  computePlanShares,
+  remainderStoredValue,
+  shareDisplay,
+} from "@/lib/payment-plan-math";
 
 // ============================================================
 // محرّر خطة الدفع (sql/232).
@@ -51,8 +50,6 @@ type Row = Omit<PlanComponent, "id" | "plan_id" | "sequence" | "notes" | "percen
   percentage: string;
 };
 
-// للعرض فقط: نسبة القسط المحسوبة تلقائياً تُعرض بـ 18 منزلة، والمرسَلة 24
-const DISPLAY_DECIMALS = 18;
 
 type EventMode = "none" | "months" | "date";
 
@@ -134,8 +131,9 @@ export default function PlanEditor({
   const touch = () => setDirty(true);
 
   const refreshPreview = useCallback(async () => {
-    const price = Number(samplePrice.replace(/,/g, ""));
-    if (!price || price <= 0) return;
+    // السعر نصّاً إلى القاعدة (NUMERIC) — لا يمرّ برقم JS
+    const price = normalizeDecimalInput(samplePrice);
+    if (!isDecimalString(price) || /^0*(\.0*)?$/.test(price)) return;
     const { data, error } = await supabase.rpc("payment_plan_quote", {
       p_plan: plan.id,
       p_base_price: price,
@@ -230,7 +228,7 @@ export default function PlanEditor({
         name: name.trim(),
         description: description.trim() || null,
         currency: currency.trim().toUpperCase() || "IQD",
-        rounding_unit: Number(rounding) || 1000,
+        rounding_unit: isDecimalString(rounding) ? rounding : "1000", // نصّاً إلى NUMERIC
         effective_from: from || null,
         effective_until: until || null,
         structure_after_months: structMode === "months" ? intOrNull(structMonths) : null,
@@ -331,24 +329,15 @@ export default function PlanEditor({
     router.push(`/dashboard/projects/${plan.project_id}/payment-plans`);
   }
 
-  // مؤشّر أثناء الكتابة — بحساب عشري دقيق (BigInt) لا float (234). الحكم
-  // لـ payment_plan_issues بعد الحفظ، والحصص الدقيقة في payment_plan_shares.
-  const ZERO = decFromInt(0);
-  const HUNDRED = decFromInt(100);
-  const countOf = (r: Row) => Math.max(1, Math.trunc(Number(r.installment_count) || 1));
-  const fixedShare = (r: Row) => mulInt(parseDec(r.percentage) ?? ZERO, countOf(r));
-  const fixedTotal = rows.filter((r) => r.enabled && !r.fills_remainder).map(fixedShare).reduce(add, ZERO);
-  const remRow = rows.find((r) => r.enabled && r.fills_remainder);
-  const remShare = sub(HUNDRED, fixedTotal);
-  const remUnit = remRow && sign(remShare) > 0 ? divInt(remShare, countOf(remRow)) : null;
+  // الدالة المركزية (payment-plan-math، 235) — نسخة القاعدة بالسماحية نفسها:
+  // حساب عشري دقيق بلا float، والحكم النهائي لـ payment_plan_issues بعد الحفظ.
+  const planShares = computePlanShares(rows);
+  const remUnit = planShares.remainderUnit;
   // دفعة الباقي: القاعدة تتجاهل percentage لها؛ يُحفظ التقدير بـ 24 منزلة للمرجع
-  const remainderStored =
-    remUnit && cmp(remUnit, HUNDRED) <= 0 ? toDecString(remUnit, PCT_MAX_DECIMALS) : "1";
-  const shareOf = (r: Row): string =>
-    toDecString(r.fills_remainder ? (r.enabled ? remShare : ZERO) : fixedShare(r));
-  const liveTotalDec = remRow ? add(fixedTotal, remShare) : fixedTotal;
-  const liveTotal = toDecString(liveTotalDec);
-  const totalIsExact = cmp(liveTotalDec, HUNDRED) === 0;
+  const remainderStored = remainderStoredValue(remUnit);
+  const shareOf = (i: number): string => shareDisplay(planShares.shares[i]);
+  const liveTotal = planShares.totalDisplay;
+  const totalIsExact = planShares.withinTolerance;
 
   const card = "rounded-2xl bg-white p-5 shadow-sm";
   const input =
@@ -497,7 +486,7 @@ export default function PlanEditor({
             className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
               totalIsExact ? "bg-green-100 text-green-700" : "bg-amber-100 text-amber-700"
             }`}
-            title="مجموع (النسبة × العدد) — مؤشّر قبل الحفظ"
+            title={`مجموع (النسبة × العدد) — الدقيق ${planShares.totalExact}٪، السماحية ${PCT_TOLERANCE} نقطة مئوية`}
           >
             المجموع <span dir="ltr">{formatPct(liveTotal)}</span>
           </span>
@@ -569,7 +558,7 @@ export default function PlanEditor({
                         {r.fills_remainder ? (
                           <p className="rounded-lg bg-brand-50 px-2 py-1.5 text-xs text-brand-700" dir="ltr" title="تُحسب في القاعدة بالدقّة الكاملة">
                             <span className="break-all">
-                              {remUnit ? formatPct(toDecString(remUnit, DISPLAY_DECIMALS)) : "—"}
+                              {remUnit ? formatPct(toDecString(remUnit, UNIT_DISPLAY_DECIMALS)) : "—"}
                             </span>
                             <span className="block text-[10px] text-gray-500" dir="rtl">تلقائياً</span>
                           </p>
@@ -653,7 +642,7 @@ export default function PlanEditor({
                         />
                       </td>
                       <td className="px-1.5 py-2 text-gray-600" dir="ltr">
-                        {formatPct(shareOf(r))}
+                        {formatPct(shareOf(i))}
                       </td>
                       <td className="px-1.5 py-2">
                         <input

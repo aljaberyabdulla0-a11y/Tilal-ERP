@@ -94,6 +94,9 @@ export default function PaymentQuoteView({
               <th className="px-3 py-2 text-start">العدد</th>
               <th className="px-3 py-2 text-start">النسبة الكلية</th>
               <th className="px-3 py-2 text-start">المبلغ الكلي ({cur})</th>
+              <th className="px-3 py-2 text-start" title="المخصَّص للمجموعة − قيمتها الدقيقة (السعر × حصّتها)">
+                فرق التقريب
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -103,6 +106,7 @@ export default function PaymentQuoteView({
                 <td className="px-3 py-2" dir="ltr">{t.count}</td>
                 <td className="px-3 py-2" dir="ltr">{formatPct(t.percentage)}</td>
                 <td className="px-3 py-2 font-semibold" dir="ltr">{formatAmount(t.amount)}</td>
+                <td className="px-3 py-2 text-xs text-gray-500" dir="ltr">{formatSigned(t.rounding_diff)}</td>
               </tr>
             ))}
             <tr className="border-t-2 border-gray-200 bg-gray-50 font-bold">
@@ -110,6 +114,9 @@ export default function PaymentQuoteView({
               <td className="px-3 py-2" dir="ltr">{quote.installments_count}</td>
               <td className="px-3 py-2" dir="ltr">{formatPct(quote.total_percentage)}</td>
               <td className="px-3 py-2" dir="ltr">{formatAmount(quote.total_amount)}</td>
+              <td className="px-3 py-2 text-xs text-gray-500" dir="ltr" title={quote.total_percentage_exact ? `مجموع النسب الدقيق ${quote.total_percentage_exact}٪` : undefined}>
+                {formatSigned(quote.rounding_adjustment)}
+              </td>
             </tr>
           </tbody>
         </table>
@@ -209,13 +216,22 @@ export default function PaymentQuoteView({
       <div className="space-y-1 text-xs text-gray-500">
         {hasEstimated && <p>* تاريخ تقديري مبنيّ على الموعد المتوقع للهيكل أو الاستلام، ويتحدّد عند وقوع الحدث.</p>}
         <p>
-          المبالغ مقرّبة لأقرب {formatAmount(quote.plan.rounding_unit)} {cur}، وفرق التقريب (
-          <span dir="ltr">{formatAmount(quote.rounding_adjustment)}</span>) محمَّل على آخر دفعة في الخطة.
+          كل قسط مقرّب لأقرب {formatAmount(quote.plan.rounding_unit)} {cur}. لكل دفعة مبلغ مخصَّص
+          (مقرّباً، وآخر دفعة في الخطة تأخذ باقي السعر)، وآخر قسط فيها يحمل فرق تقريبها — فمجموع الجدول
+          يساوي السعر التعاقدي بالضبط، وكل فرق ظاهر في عمود «فرق التقريب».
         </p>
         <p>جدول توضيحي لطريقة الدفع وليس عقداً ولا فاتورة. الشروط النهائية في عقد المطوّر.</p>
       </div>
     </div>
   );
+}
+
+// فرق تقريب بإشارته: +12,345 / −19,523.81 / 0
+function formatSigned(v: number | null | undefined): string {
+  if (v === null || v === undefined) return "—";
+  const n = Number(v);
+  if (n === 0) return "0";
+  return `${n > 0 ? "+" : "−"}${formatAmount(Math.abs(n))}`;
 }
 
 function Stat({

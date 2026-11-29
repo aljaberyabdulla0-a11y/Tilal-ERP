@@ -53,8 +53,10 @@ begin
     select s.contribution into v from public.payment_plan_shares(p) s where s.component_id = cid;
     log := log || tests.pp_check(v = 19.000000000000000002,
       'الحصص: 0.452380952380952381 × 42 = 19.000000000000000002 بالضبط');
-    log := log || tests.pp_check(tests.pp_issues(p) like '%100.000000000000000002٪%',
-      'التحقق يرى الفرق في المنزلة 18 (100.000000000000000002٪) — لا يُخفيه تقريب');
+    -- منذ 235: انحراف 2×10⁻¹⁸ ضمن السماحية فيُقبل، ويبقى الدقيق ظاهراً للتدقيق
+    log := log || tests.pp_check(tests.pp_issues(p) = ''
+      and public.payment_plan_quote(p, 400000000, 0, '2027-03-15')->>'total_percentage_exact' = '100.000000000000000002',
+      'التحقق يحسب بالقيمة الكاملة (100.000000000000000002) ويقبلها ضمن السماحية');
 
     -- خطة مجموعها 100 بالضبط بنسبة 18 منزلة: 80.999999999999999998 + 19.000000000000000002
     delete from public.payment_plan_components where plan_id = p and type_code in ('structure', 'handover', 'monthly_pre');

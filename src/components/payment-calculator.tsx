@@ -5,6 +5,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import PaymentQuoteView from "@/components/payment-quote-view";
 import { Quote, baghdadToday, dbMessage, formatAmount } from "@/lib/payment-plans";
+import { isDecimalString, normalizeDecimalInput } from "@/lib/decimal";
 
 // ============================================================
 // حاسبة الدفع على صفحة الوحدة (sql/232).
@@ -38,12 +39,15 @@ export default function PaymentCalculator({
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const num = (s: string) => Number(s.replace(/,/g, ""));
+  // المبالغ نصّاً إلى القاعدة (NUMERIC) — لا تمرّ برقم JS (235)
+  const dec = (s: string) => normalizeDecimalInput(s);
+  const positive = (s: string) => isDecimalString(s) && !/^0*(\.0*)?$/.test(s);
 
   useEffect(() => {
     if (!planId) return;
-    const base = num(price);
-    if (!price || !Number.isFinite(base) || base <= 0) {
+    const base = dec(price);
+    const disc = dec(discount);
+    if (!positive(base) || (disc !== "" && !isDecimalString(disc))) {
       setQuote(null);
       setErr(unitPrice ? null : "سعر الوحدة غير مسجَّل — أدخل السعر المتفق عليه للمعاينة.");
       return;
@@ -54,7 +58,7 @@ export default function PaymentCalculator({
       const { data, error } = await supabase.rpc("payment_plan_quote", {
         p_plan: planId,
         p_base_price: base,
-        p_discount: discount ? num(discount) : 0,
+        p_discount: disc || "0",
         p_contract_date: date || null,
       });
       setBusy(false);
@@ -92,8 +96,8 @@ export default function PaymentCalculator({
       ? `/dashboard/units/${unitId}/payment-quote?` +
         new URLSearchParams({
           plan: planId,
-          price: String(num(price)),
-          ...(discount ? { discount: String(num(discount)) } : {}),
+          price: dec(price),
+          ...(discount ? { discount: dec(discount) } : {}),
           date,
         }).toString()
       : undefined;

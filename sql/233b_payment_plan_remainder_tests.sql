@@ -41,8 +41,10 @@ begin
      where plan_id = p and type_code = 'monthly_post';
     select percentage into v from public.payment_plan_components where plan_id = p and type_code = 'monthly_post';
     log := log || tests.pp_check(v = 0.452380952381, 'الدقّة: 0.452380952381 تُحفظ بـ 12 منزلة بلا قطع');
-    log := log || tests.pp_check(tests.pp_issues(p) like '%100.000000000002٪%',
-      'وحتى بـ 12 منزلة لا يساوي × 42 تسعة عشر بالضبط — الإدخال اليدوي لا يكفي');
+    -- منذ 235: انحراف 2×10⁻¹² ضمن السماحية (10⁻⁹) فتُقبل، والدقيق محفوظ للتدقيق
+    log := log || tests.pp_check(tests.pp_issues(p) = ''
+      and public.payment_plan_quote(p, 400000000, 0, '2027-03-15')->>'total_percentage_exact' = '100.000000000002',
+      'بـ 12 منزلة: × 42 = 19.000000000002 — مقبولة ضمن السماحية والدقيق محفوظ');
 
     -- ================= القبول: الباقي تلقائياً =================
     update public.payment_plan_components set fills_remainder = true, percentage = 1
@@ -87,8 +89,10 @@ begin
         where r->>'type_code' = 'monthly_post' and (r->>'index')::int = 1) = 1809523.809524,
       'المبلغ الدقيق قبل التقريب من الحصّة: 1,809,523.809524');
     log := log || tests.pp_check(
-      (q->>'rounding_adjustment')::numeric = round(1790000 - 76000000.0 / 42, 6),
-      'فرق التقريب موثّق في rounding_adjustment');
+      (select (r->>'rounding_diff')::numeric from jsonb_array_elements(q->'rows') r
+        where r->>'type_code' = 'monthly_post' and (r->>'index')::int = 42) = round(1790000 - 76000000.0 / 42, 6)
+      and (q->>'rounding_adjustment')::numeric = 0,
+      'فرق التقريب موثّق على آخر قسط (rounding_diff)، والفرق الكلي صفر');
 
     -- بقية الدفعات لم تتغيّر
     log := log || tests.pp_check(

@@ -17,6 +17,21 @@ import {
   formatDueDate,
   formatPct,
 } from "@/lib/payment-plans";
+import {
+  PCT_MAX_DECIMALS,
+  add,
+  cmp,
+  decFromInt,
+  decimalsOf,
+  divInt,
+  isDecimalString,
+  mulInt,
+  normalizeDecimalInput,
+  parseDec,
+  sign,
+  sub,
+  toDecString,
+} from "@/lib/decimal";
 
 // ============================================================
 // محرّر خطة الدفع (sql/232).
@@ -27,16 +42,17 @@ import {
 // أثناء الكتابة مؤشّر فقط.
 // ============================================================
 
-// النسبة نصٌّ كما كتبها المستخدم: لا تمرّ برقم JS عشري (float) فتفقد منازلها،
-// وتُرسل نصّاً فتحفظها القاعدة كما هي (numeric(20,12) — 233).
+// النسبة نصٌّ كما كتبها المستخدم أو قرأتها القاعدة (::text): لا تمرّ برقم JS
+// عشري (float) فتفقد منازلها، وتُرسل نصّاً فتحفظها القاعدة كما هي — حتى 24
+// منزلة، وما زاد يرفضه قيد القاعدة لا يقرّبه (234).
 type Row = Omit<PlanComponent, "id" | "plan_id" | "sequence" | "notes" | "percentage"> & {
   id?: string;
   key: string;
   percentage: string;
 };
 
-const MAX_DECIMALS = 12;
-const decimalsOf = (v: string) => (v.split(".")[1] ?? "").length;
+// للعرض فقط: نسبة القسط المحسوبة تلقائياً تُعرض بـ 18 منزلة، والمرسَلة 24
+const DISPLAY_DECIMALS = 18;
 
 type EventMode = "none" | "months" | "date";
 
@@ -197,6 +213,15 @@ export default function PlanEditor({
   const intOrNull = (s: string) => (s.trim() === "" ? null : Math.trunc(Number(s)));
 
   async function save() {
+    // تحقّق قبل الإرسال: لا تقريب ولا اقتطاع — المدخل يُقبل كما هو أو يُرفض
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.fills_remainder) continue;
+      const v = r.percentage.trim();
+      if (!isDecimalString(v)) return setErr(`الدفعة #${i + 1}: النسبة «${v || "فارغة"}» ليست رقماً صالحاً`);
+      if (decimalsOf(v) > PCT_MAX_DECIMALS)
+        return setErr(`الدفعة #${i + 1}: الحد الأقصى ${PCT_MAX_DECIMALS} منزلة عشرية — النسبة فيها ${decimalsOf(v)}`);
+    }
     setBusy(true);
     setErr(null);
     const { error: e1 } = await supabase
@@ -306,18 +331,24 @@ export default function PlanEditor({
     router.push(`/dashboard/projects/${plan.project_id}/payment-plans`);
   }
 
-  // مؤشّر أثناء الكتابة فقط — الحكم لـ payment_plan_issues بعد الحفظ،
-  // والحساب الدقيق في payment_plan_shares (233)
-  const fixedTotal = rows
-    .filter((r) => r.enabled && !r.fills_remainder)
-    .reduce((s, r) => s + Number(r.percentage || 0) * Number(r.installment_count || 0), 0);
+  // مؤشّر أثناء الكتابة — بحساب عشري دقيق (BigInt) لا float (234). الحكم
+  // لـ payment_plan_issues بعد الحفظ، والحصص الدقيقة في payment_plan_shares.
+  const ZERO = decFromInt(0);
+  const HUNDRED = decFromInt(100);
+  const countOf = (r: Row) => Math.max(1, Math.trunc(Number(r.installment_count) || 1));
+  const fixedShare = (r: Row) => mulInt(parseDec(r.percentage) ?? ZERO, countOf(r));
+  const fixedTotal = rows.filter((r) => r.enabled && !r.fills_remainder).map(fixedShare).reduce(add, ZERO);
   const remRow = rows.find((r) => r.enabled && r.fills_remainder);
-  const remShare = 100 - fixedTotal;
-  const remUnit = remRow ? remShare / Number(remRow.installment_count || 1) : 0;
-  const remainderStored = remUnit > 0 && remUnit <= 100 ? remUnit.toFixed(MAX_DECIMALS) : "1";
-  const shareOf = (r: Row) =>
-    r.fills_remainder ? (r.enabled ? remShare : 0) : Number(r.percentage || 0) * Number(r.installment_count || 0);
-  const liveTotal = remRow ? fixedTotal + remShare : fixedTotal;
+  const remShare = sub(HUNDRED, fixedTotal);
+  const remUnit = remRow && sign(remShare) > 0 ? divInt(remShare, countOf(remRow)) : null;
+  // دفعة الباقي: القاعدة تتجاهل percentage لها؛ يُحفظ التقدير بـ 24 منزلة للمرجع
+  const remainderStored =
+    remUnit && cmp(remUnit, HUNDRED) <= 0 ? toDecString(remUnit, PCT_MAX_DECIMALS) : "1";
+  const shareOf = (r: Row): string =>
+    toDecString(r.fills_remainder ? (r.enabled ? remShare : ZERO) : fixedShare(r));
+  const liveTotalDec = remRow ? add(fixedTotal, remShare) : fixedTotal;
+  const liveTotal = toDecString(liveTotalDec);
+  const totalIsExact = cmp(liveTotalDec, HUNDRED) === 0;
 
   const card = "rounded-2xl bg-white p-5 shadow-sm";
   const input =
@@ -464,11 +495,11 @@ export default function PlanEditor({
           <h2 className="text-sm font-bold text-gray-700">الدفعات</h2>
           <span
             className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
-              Math.abs(liveTotal - 100) < 1e-9 ? "bg-green-100 text-green-700" : "bg-amber-100 text-amber-700"
+              totalIsExact ? "bg-green-100 text-green-700" : "bg-amber-100 text-amber-700"
             }`}
             title="مجموع (النسبة × العدد) — مؤشّر قبل الحفظ"
           >
-            المجموع {formatPct(Math.round(liveTotal * 1e8) / 1e8)}
+            المجموع <span dir="ltr">{formatPct(liveTotal)}</span>
           </span>
           {editable && (
             <select
@@ -534,10 +565,12 @@ export default function PlanEditor({
                           <p key={k} className="mt-1 text-xs text-red-700">{x.message}</p>
                         ))}
                       </td>
-                      <td className="w-32 px-1.5 py-2">
+                      <td className="w-56 px-1.5 py-2">
                         {r.fills_remainder ? (
                           <p className="rounded-lg bg-brand-50 px-2 py-1.5 text-xs text-brand-700" dir="ltr" title="تُحسب في القاعدة بالدقّة الكاملة">
-                            {remUnit > 0 ? `≈ ${formatPct(remUnit)}` : "—"}
+                            <span className="break-all">
+                              {remUnit ? formatPct(toDecString(remUnit, DISPLAY_DECIMALS)) : "—"}
+                            </span>
                             <span className="block text-[10px] text-gray-500" dir="rtl">تلقائياً</span>
                           </p>
                         ) : (
@@ -547,11 +580,19 @@ export default function PlanEditor({
                               inputMode="decimal"
                               dir="ltr"
                               value={r.percentage}
-                              onChange={(e) => update(r.key, { percentage: e.target.value })}
-                              className={input}
+                              onChange={(e) => update(r.key, { percentage: normalizeDecimalInput(e.target.value) })}
+                              title={r.percentage}
+                              spellCheck={false}
+                              autoComplete="off"
+                              className={input + " font-mono text-xs"}
                             />
-                            {decimalsOf(r.percentage) > MAX_DECIMALS && (
-                              <p className="mt-1 text-[10px] text-amber-700">تُحفظ {MAX_DECIMALS} منزلة فقط</p>
+                            {r.percentage !== "" && !isDecimalString(r.percentage) && (
+                              <p className="mt-1 text-[10px] text-red-700">رقم غير صالح</p>
+                            )}
+                            {decimalsOf(r.percentage) > PCT_MAX_DECIMALS && (
+                              <p className="mt-1 text-[10px] text-red-700">
+                                الحد الأقصى {PCT_MAX_DECIMALS} منزلة عشرية (المدخل {decimalsOf(r.percentage)}) — لن يُحفظ
+                              </p>
                             )}
                           </>
                         )}
@@ -612,7 +653,7 @@ export default function PlanEditor({
                         />
                       </td>
                       <td className="px-1.5 py-2 text-gray-600" dir="ltr">
-                        {formatPct(Math.round(shareOf(r) * 1e8) / 1e8)}
+                        {formatPct(shareOf(r))}
                       </td>
                       <td className="px-1.5 py-2">
                         <input

@@ -1,3 +1,5 @@
+import { trimDecimalString } from "@/lib/decimal";
+
 // ============================================================
 // خطط الدفع وحاسبة الأقساط (sql/232) — أداة عرض للمبيعات.
 //
@@ -70,7 +72,7 @@ export type PlanComponent = {
   type_code: string;
   sequence: number;
   label: string | null;
-  percentage: number;
+  percentage: string; // نصّ عشري كما في القاعدة (حتى 24 منزلة) — لا float (234)
   installment_count: number;
   interval_months: number | null;
   anchor: Anchor;
@@ -97,8 +99,8 @@ export type QuoteRow = {
   label: string;
   index: number;
   of: number;
-  percentage: number;          // نسبة القسط للعرض (11 منزلة)
-  percentage_exact?: number;   // بالدقّة الكاملة من payment_plan_shares (233)
+  percentage: string;          // نسبة القسط للعرض (18 منزلة، نصّاً — 234)
+  percentage_exact?: string;   // 24 منزلة من payment_plan_shares
   fills_remainder?: boolean;
   anchor: Anchor;
   due_date: string | null;
@@ -114,7 +116,7 @@ export type QuoteTotal = {
   type_code: string;
   type_name: string;
   count: number;
-  percentage: number;
+  percentage: string; // حصّة المجموعة نصّاً
   amount: number;
 };
 
@@ -138,7 +140,7 @@ export type Quote = {
   warnings: string[];
   rows: QuoteRow[];
   totals: QuoteTotal[];
-  total_percentage: number | null;
+  total_percentage: string | null;
   total_amount: number | null;
   installments_count: number;
   remaining: number;
@@ -152,10 +154,11 @@ export function formatAmount(value: number | null | undefined): string {
   return Number(value).toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-export function formatPct(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "—";
-  // حتى 11 منزلة: 19 ÷ 42 تُعرض 0.45238095238٪ لا 0.4524٪ (233)
-  return `${Number(value).toLocaleString("en-US", { maximumFractionDigits: 11 })}٪`;
+// النسبة تُعرض كما جاءت نصّاً بلا أصفار زائدة ولا تحويل إلى float (234):
+// 0.452380952380952381 تبقى كاملة، و 13.000 ← 13
+export function formatPct(value: string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  return `${trimDecimalString(value)}٪`;
 }
 
 // يوم/شهر/سنة — كما يقرؤها الزبون العراقي

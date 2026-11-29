@@ -67,9 +67,9 @@ begin
       from jsonb_array_elements(q->'totals') t where t->>'type_code' = 'monthly_post';
     log := log || tests.pp_check(v = 19 and n = 42, 'الملخّص: الشهري بعد الاستلام 42 قسطاً = 19٪');
     log := log || tests.pp_check(
-      (select bool_and(r->>'percentage' = '0.45238095238') from jsonb_array_elements(q->'rows') r
+      (select bool_and(round((r->>'percentage')::numeric, 11) = 0.45238095238) from jsonb_array_elements(q->'rows') r
         where r->>'type_code' = 'monthly_post'),
-      'كل قسط يعرض 0.45238095238٪');
+      'كل قسط يعرض 0.45238095238…٪ (11 منزلة في 233، 18 بعد 234)');
     log := log || tests.pp_check(
       (q->>'total_amount')::numeric = 400000000 and (q->>'remaining')::numeric = 0,
       'مجموع المبالغ = السعر (400,000,000) والمتبقّي صفر');

@@ -39,10 +39,15 @@ export async function getPlan(planId: string): Promise<{
   if (!plan) return null;
   const { data: comps } = await supabase
     .from("payment_plan_components")
-    .select("*")
+    // النسبة نصّاً (::text): supabase-js يحوّل numeric إلى رقم JS فيقطع ما بعد
+    // ~16 رقماً معنوياً، فتعود 0.452380952380952381 مقطوعة (234)
+    .select(
+      "id, plan_id, type_code, sequence, label, percentage:percentage::text, installment_count, " +
+        "interval_months, anchor, offset_months, start_date, is_required, enabled, notes, fills_remainder",
+    )
     .eq("plan_id", planId)
     .order("sequence");
-  return { plan: plan as PaymentPlan, components: (comps ?? []) as PlanComponent[] };
+  return { plan: plan as PaymentPlan, components: (comps ?? []) as unknown as PlanComponent[] };
 }
 
 export async function getPlanPermissions(projectId: string): Promise<{

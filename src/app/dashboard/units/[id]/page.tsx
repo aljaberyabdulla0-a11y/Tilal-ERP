@@ -35,6 +35,8 @@ import DealCommission from "@/components/deal-commission";
 import ReverseSale from "@/components/reverse-sale";
 import SaleRequest from "@/components/sale-request";
 import UnitActions from "./unit-actions";
+import PaymentCalculator from "@/components/payment-calculator";
+import { getPlanPermissions, getProjectPlans } from "@/lib/payment-plans-server";
 
 // تسميات الحقول الإضافية القادمة من ملفات الرفع
 const EXTRA_ATTR_LABELS: Record<string, string> = {
@@ -91,6 +93,14 @@ export default async function UnitDetailsPage({
 
   // الصفقة المكتملة: منها تُستحقّ عمولة تلال عند تأكيد المقدمة (sql/056)
   const sold = reservations.find((r) => r.status === "بيع مكتمل") ?? null;
+  // خطط الدفع المعتمدة لمشروع الوحدة — الحاسبة لا تعرض غيرها
+  const [projectPlans, planPerms] = unit.project_id
+    ? await Promise.all([getProjectPlans(unit.project_id), getPlanPermissions(unit.project_id)])
+    : [[], { canEdit: false, canApprove: false }];
+  const approvedPlans = projectPlans
+    .filter((p) => p.status === "معتمدة")
+    .map((p) => ({ id: p.id, name: p.name, is_default: p.is_default, description: p.description }));
+
   const supabase = await createClient();
   const { data: scData } = sold
     ? await supabase
@@ -383,6 +393,28 @@ export default async function UnitDetailsPage({
                   {unit.notes}
                 </p>
               )}
+            </div>
+
+            {/* حاسبة الدفع — عرض للزبون، لا تمرّ بالمحاسبة (sql/232) */}
+            <div className={card + " print:hidden"}>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-gray-700">حاسبة الدفع</h2>
+                {unit.project_id && (
+                  <Link
+                    href={`/dashboard/projects/${unit.project_id}/payment-plans`}
+                    className="text-xs text-brand-700 hover:underline"
+                  >
+                    خطط دفع المشروع
+                  </Link>
+                )}
+              </div>
+              <PaymentCalculator
+                unitId={unit.id}
+                projectId={unit.project_id}
+                unitPrice={unit.price}
+                plans={approvedPlans}
+                canManage={planPerms.canEdit || planPerms.canApprove}
+              />
             </div>
 
             {/* الحجوزات والبيع */}

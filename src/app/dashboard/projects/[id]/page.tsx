@@ -85,6 +85,14 @@ export default async function ProjectInventoryPage({
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-2">
+          {/* خطط الدفع لكل من يرى المشروع: المبيعات ترى المعتمدة (sql/232) */}
+          <Link
+            href={`/dashboard/projects/${project.id}/payment-plans`}
+            className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-100"
+          >
+            خطط الدفع
+          </Link>
         {canManage && (
           <div className="flex flex-wrap items-center gap-2">
             <Link
@@ -115,6 +123,7 @@ export default async function ProjectInventoryPage({
             </Link>
           </div>
         )}
+        </div>
       </header>
 
       <section className="space-y-5 p-6">

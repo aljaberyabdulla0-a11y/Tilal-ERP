@@ -32,7 +32,7 @@ export default function RunFollowupScan() {
     setMsg(
       `تم الفحص: ${r.due_today} موعدها اليوم · ${r.overdue} متأخرة · ` +
         (r.escalated > 0
-          ? `${r.escalated} صُعّدت للإدارة`
+          ? `${r.escalated} متأخرة بلا تحديث — يصعّدها محرّك التصعيد عبر التسلسل الإداري`
           : "لا يوجد ما يستدعي التصعيد")
     );
     router.refresh();

@@ -1292,6 +1292,7 @@ export const NOTIFICATION_PRIORITY_STYLE: Record<string, string> = {
 };
 export const NOTIFICATION_CATEGORY_LABELS: Record<string, string> = {
   sla: "مستوى الخدمة",
+  escalation: "المتابعة والتصعيد",
   "توزيع": "التوزيع",
   "مهمة": "المهامّ",
   "متابعة": "المتابعات",

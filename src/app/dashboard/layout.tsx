@@ -271,6 +271,8 @@ export default async function DashboardLayout({
       : [{ href: "/dashboard/projects", label: t.nav.projects, icon: "apartment", prefixes: ["/dashboard/projects"] }]),
 
     { href: "/dashboard/tasks", label: t.nav.tasks, icon: "checklist", prefixes: ["/dashboard/tasks"] },
+    // المتابعة والتصعيد (sql/231): لكل موظف — ما عليه، وما صُعِّد إليه، وفريقه. الرؤية من القاعدة.
+    { href: "/dashboard/escalations", label: "المتابعة والتصعيد", icon: "notification_important", prefixes: ["/dashboard/escalations"] },
     {
       href: "/dashboard/chat",
       label: t.nav.chat,

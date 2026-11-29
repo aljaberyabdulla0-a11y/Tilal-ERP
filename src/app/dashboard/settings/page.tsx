@@ -76,6 +76,20 @@ export default async function SettingsPage() {
           <span className="material-symbols-outlined text-gray-400">chevron_left</span>
         </Link>
 
+        {/* محرّك التصعيد (sql/231): التسلسل لكل قسم، المهل، العطل */}
+        <Link
+          href="/dashboard/settings/escalations"
+          className="flex items-center justify-between rounded-xl border bg-white p-5 shadow-sm transition hover:border-brand-300"
+        >
+          <div>
+            <h2 className="text-lg font-bold text-gray-800">التسلسل الإداري ومهل التصعيد</h2>
+            <p className="text-sm text-gray-500">
+              من يُبلَّغ عند كل تأخير وبعد كم ساعة عمل — لكل قسم ونوع مهمة وأولوية — والعطل الرسمية.
+            </p>
+          </div>
+          <span className="material-symbols-outlined text-gray-400">chevron_left</span>
+        </Link>
+
         {/* لوحة كل شخص: تلقائياً من المنصب والعلاقات، وتخصيص المدير (sql/184) */}
         <Link
           href="/dashboard/settings/dashboards"

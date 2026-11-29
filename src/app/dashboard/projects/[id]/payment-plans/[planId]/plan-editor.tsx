@@ -27,10 +27,16 @@ import {
 // أثناء الكتابة مؤشّر فقط.
 // ============================================================
 
-type Row = Omit<PlanComponent, "id" | "plan_id" | "sequence" | "notes"> & {
+// النسبة نصٌّ كما كتبها المستخدم: لا تمرّ برقم JS عشري (float) فتفقد منازلها،
+// وتُرسل نصّاً فتحفظها القاعدة كما هي (numeric(20,12) — 233).
+type Row = Omit<PlanComponent, "id" | "plan_id" | "sequence" | "notes" | "percentage"> & {
   id?: string;
   key: string;
+  percentage: string;
 };
+
+const MAX_DECIMALS = 12;
+const decimalsOf = (v: string) => (v.split(".")[1] ?? "").length;
 
 type EventMode = "none" | "months" | "date";
 
@@ -43,7 +49,7 @@ function toRow(c: PlanComponent): Row {
     key: c.id,
     type_code: c.type_code,
     label: c.label,
-    percentage: Number(c.percentage),
+    percentage: String(c.percentage),
     installment_count: c.installment_count,
     interval_months: c.interval_months,
     anchor: c.anchor,
@@ -51,6 +57,7 @@ function toRow(c: PlanComponent): Row {
     start_date: c.start_date,
     is_required: c.is_required,
     enabled: c.enabled,
+    fills_remainder: c.fills_remainder ?? false,
   };
 }
 
@@ -148,7 +155,7 @@ export default function PlanEditor({
         key: newKey(),
         type_code: t.code,
         label: null,
-        percentage: t.repeats ? 1 : 10,
+        percentage: t.repeats ? "1" : "10",
         installment_count: t.repeats ? 12 : 1,
         interval_months: t.default_interval_months,
         anchor: t.default_anchor,
@@ -156,8 +163,15 @@ export default function PlanEditor({
         start_date: null,
         is_required: true,
         enabled: true,
+        fills_remainder: false,
       },
     ]);
+    touch();
+  }
+
+  // «الباقي تلقائياً» لدفعة واحدة: اختيارها يُلغي غيرها
+  function setRemainder(key: string, on: boolean) {
+    setRows((rs) => rs.map((r) => ({ ...r, fills_remainder: r.key === key ? on : on ? false : r.fills_remainder })));
     touch();
   }
 
@@ -216,7 +230,10 @@ export default function PlanEditor({
         type_code: r.type_code,
         sequence: i + 1,
         label: r.label?.trim() || null,
-        percentage: Number(r.percentage),
+        // دفعة الباقي: القاعدة تحسب نسبتها من الحصص وتتجاهل هذا الحقل،
+        // فيُحفظ فيه التقدير للمرجع فقط (وقيمة صالحة لقيد > 0)
+        percentage: r.fills_remainder ? remainderStored : r.percentage.trim(),
+        fills_remainder: r.fills_remainder,
         installment_count: Math.trunc(Number(r.installment_count)) || 1,
         interval_months: t?.repeats || Number(r.installment_count) > 1 ? r.interval_months : null,
         anchor: r.anchor,
@@ -289,10 +306,18 @@ export default function PlanEditor({
     router.push(`/dashboard/projects/${plan.project_id}/payment-plans`);
   }
 
-  // مؤشّر أثناء الكتابة فقط — الحكم لـ payment_plan_issues بعد الحفظ
-  const liveTotal = rows
-    .filter((r) => r.enabled)
+  // مؤشّر أثناء الكتابة فقط — الحكم لـ payment_plan_issues بعد الحفظ،
+  // والحساب الدقيق في payment_plan_shares (233)
+  const fixedTotal = rows
+    .filter((r) => r.enabled && !r.fills_remainder)
     .reduce((s, r) => s + Number(r.percentage || 0) * Number(r.installment_count || 0), 0);
+  const remRow = rows.find((r) => r.enabled && r.fills_remainder);
+  const remShare = 100 - fixedTotal;
+  const remUnit = remRow ? remShare / Number(remRow.installment_count || 1) : 0;
+  const remainderStored = remUnit > 0 && remUnit <= 100 ? remUnit.toFixed(MAX_DECIMALS) : "1";
+  const shareOf = (r: Row) =>
+    r.fills_remainder ? (r.enabled ? remShare : 0) : Number(r.percentage || 0) * Number(r.installment_count || 0);
+  const liveTotal = remRow ? fixedTotal + remShare : fixedTotal;
 
   const card = "rounded-2xl bg-white p-5 shadow-sm";
   const input =
@@ -443,7 +468,7 @@ export default function PlanEditor({
             }`}
             title="مجموع (النسبة × العدد) — مؤشّر قبل الحفظ"
           >
-            المجموع {formatPct(Math.round(liveTotal * 10000) / 10000)}
+            المجموع {formatPct(Math.round(liveTotal * 1e8) / 1e8)}
           </span>
           {editable && (
             <select
@@ -464,7 +489,9 @@ export default function PlanEditor({
         </div>
         <p className="mb-3 text-xs text-gray-500">
           النسبة = نسبة <b>القسط الواحد</b> من السعر التعاقدي. مثال: 0.5٪ × 24 قسطاً = 12٪ من السعر.
-          الإزاحة = عدد الأشهر من شرط الاستحقاق حتى أول قسط.
+          الإزاحة = عدد الأشهر من شرط الاستحقاق حتى أول قسط. إن لم يُقسم الباقي
+          بالتساوي (مثل 19٪ على 42 قسطاً) فعلّم «الباقي تلقائياً» على تلك الدفعة: يحسب النظام
+          نسبة القسط بالدقّة الكاملة ويبقى المجموع 100٪ بالضبط.
         </p>
 
         {rows.length === 0 ? (
@@ -482,6 +509,7 @@ export default function PlanEditor({
                   <th className="px-1.5 py-2 text-start">شرط الاستحقاق</th>
                   <th className="px-1.5 py-2 text-start">الإزاحة (شهر)</th>
                   <th className="px-1.5 py-2 text-start">الإسهام</th>
+                  <th className="px-1.5 py-2 text-start" title="يأخذ باقي الـ 100٪ وتُحسب نسبة قسطه تلقائياً">الباقي تلقائياً</th>
                   <th className="px-1.5 py-2 text-start">مفعّلة</th>
                   <th />
                 </tr>
@@ -506,15 +534,27 @@ export default function PlanEditor({
                           <p key={k} className="mt-1 text-xs text-red-700">{x.message}</p>
                         ))}
                       </td>
-                      <td className="w-24 px-1.5 py-2">
-                        <input
-                          disabled={!editable}
-                          inputMode="decimal"
-                          dir="ltr"
-                          value={r.percentage}
-                          onChange={(e) => update(r.key, { percentage: e.target.value as unknown as number })}
-                          className={input}
-                        />
+                      <td className="w-32 px-1.5 py-2">
+                        {r.fills_remainder ? (
+                          <p className="rounded-lg bg-brand-50 px-2 py-1.5 text-xs text-brand-700" dir="ltr" title="تُحسب في القاعدة بالدقّة الكاملة">
+                            {remUnit > 0 ? `≈ ${formatPct(remUnit)}` : "—"}
+                            <span className="block text-[10px] text-gray-500" dir="rtl">تلقائياً</span>
+                          </p>
+                        ) : (
+                          <>
+                            <input
+                              disabled={!editable}
+                              inputMode="decimal"
+                              dir="ltr"
+                              value={r.percentage}
+                              onChange={(e) => update(r.key, { percentage: e.target.value })}
+                              className={input}
+                            />
+                            {decimalsOf(r.percentage) > MAX_DECIMALS && (
+                              <p className="mt-1 text-[10px] text-amber-700">تُحفظ {MAX_DECIMALS} منزلة فقط</p>
+                            )}
+                          </>
+                        )}
                       </td>
                       <td className="w-20 px-1.5 py-2">
                         <input
@@ -572,7 +612,16 @@ export default function PlanEditor({
                         />
                       </td>
                       <td className="px-1.5 py-2 text-gray-600" dir="ltr">
-                        {formatPct(Math.round(Number(r.percentage || 0) * Number(r.installment_count || 0) * 10000) / 10000)}
+                        {formatPct(Math.round(shareOf(r) * 1e8) / 1e8)}
+                      </td>
+                      <td className="px-1.5 py-2">
+                        <input
+                          type="checkbox"
+                          disabled={!editable || !t?.repeats}
+                          checked={r.fills_remainder}
+                          onChange={(e) => setRemainder(r.key, e.target.checked)}
+                          title={t?.repeats ? "يأخذ باقي الـ 100٪" : "للأقساط المتكرّرة فقط"}
+                        />
                       </td>
                       <td className="px-1.5 py-2">
                         <input

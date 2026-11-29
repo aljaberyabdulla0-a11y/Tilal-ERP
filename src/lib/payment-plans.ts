@@ -79,6 +79,7 @@ export type PlanComponent = {
   is_required: boolean;
   enabled: boolean;
   notes: string | null;
+  fills_remainder: boolean; // يأخذ باقي الـ 100٪ — النسبة تُحسب في القاعدة (233)
 };
 
 export type PlanIssue = {
@@ -96,7 +97,9 @@ export type QuoteRow = {
   label: string;
   index: number;
   of: number;
-  percentage: number;
+  percentage: number;          // نسبة القسط للعرض (11 منزلة)
+  percentage_exact?: number;   // بالدقّة الكاملة من payment_plan_shares (233)
+  fills_remainder?: boolean;
   anchor: Anchor;
   due_date: string | null;
   estimated: boolean;
@@ -151,7 +154,8 @@ export function formatAmount(value: number | null | undefined): string {
 
 export function formatPct(value: number | null | undefined): string {
   if (value === null || value === undefined) return "—";
-  return `${Number(value).toLocaleString("en-US", { maximumFractionDigits: 4 })}٪`;
+  // حتى 11 منزلة: 19 ÷ 42 تُعرض 0.45238095238٪ لا 0.4524٪ (233)
+  return `${Number(value).toLocaleString("en-US", { maximumFractionDigits: 11 })}٪`;
 }
 
 // يوم/شهر/سنة — كما يقرؤها الزبون العراقي

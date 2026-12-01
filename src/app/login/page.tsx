@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -20,6 +20,13 @@ export default function LoginPage() {
   const [showPw, setShowPw] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // عودة من رابط استعادة فاشل (منتهٍ أو مستخدم مسبقاً) — /auth/confirm
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("error") === "recovery") {
+      setError("رابط استعادة كلمة المرور غير صالح أو انتهت صلاحيته — اطلب رابطاً جديداً من «نسيت كلمة المرور».");
+    }
+  }, []);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();

@@ -4,6 +4,7 @@ import "./globals.css";
 import { dirOf } from "@/lib/i18n/config";
 import { getI18n } from "@/lib/i18n/server";
 import { I18nProvider } from "@/lib/i18n/client";
+import AuthHashHandler from "@/components/auth-hash-handler";
 
 // خط النظام (IBM Plex Sans Arabic) — يدعم العربية والإنجليزية بمجموعة
 // حروف واحدة، فلا نحتاج خطاً ثانياً عند التبديل ولا رحلة شبكة إضافية.
@@ -44,6 +45,7 @@ export default function RootLayout({
         />
       </head>
       <body>
+        <AuthHashHandler />
         <I18nProvider locale={locale} dictionary={t}>
           {children}
         </I18nProvider>

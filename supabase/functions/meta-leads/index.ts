@@ -20,6 +20,8 @@
 //       2) sweep: once an hour per integration, list the page's forms and their leads since the last
 //          sweep (mkt_integrations.lead_sweep_at). Any lead the webhook never delivered is written now.
 //          The unique (provider, external_id) makes the sweep and the webhook idempotent together.
+//   A failure of either step is a row in mkt_event_errors (source 'meta-leads', context.stage 'retry' | 'sweep');
+//   a failed sweep waits an hour per integration instead of retrying every 15 minutes.
 //
 // Security:
 //   • GET (subscription verification): hub.verify_token = META_VERIFY_TOKEN.
@@ -82,8 +84,15 @@ Deno.serve(async (req) => {
     const ok = (await admin.rpc("mkt_cron_secret_ok", { p_secret: cron })).data === true;
     if (!ok) return new Response("forbidden", { status: 401 });
     const result = { retried: 0, swept: 0, errors: [] as string[] };
-    try { result.retried = await retryPending(admin); } catch (e) { result.errors.push(msg(e)); }
-    try { result.swept = await sweepForms(admin); } catch (e) { result.errors.push(msg(e)); }
+    // A failure is written to mkt_event_errors (visible, kept) — not only to the HTTP response, which pg_net keeps for hours
+    try { result.retried = await retryPending(admin); } catch (e) {
+      result.errors.push(msg(e));
+      await logError(admin, `إعادة المحاولة: ${msg(e)}`, { stage: "retry" });
+    }
+    try { result.swept = await sweepForms(admin, result.errors); } catch (e) {
+      result.errors.push(msg(e));
+      await logError(admin, `كنس النماذج: ${msg(e)}`, { stage: "sweep" });
+    }
     return json(result);
   }
 
@@ -237,7 +246,7 @@ async function retryPending(admin: SupabaseClient): Promise<number> {
 }
 
 // ===== sweep: what the webhook never delivered =====
-async function sweepForms(admin: SupabaseClient): Promise<number> {
+async function sweepForms(admin: SupabaseClient, errors: string[] = []): Promise<number> {
   const { data } = await admin.from("mkt_integrations").select("id, page_ref, mapping, lead_sweep_at").eq("provider", "meta").eq("is_active", true);
   let written = 0;
   for (const integ of (data ?? []) as Integration[]) {
@@ -245,33 +254,55 @@ async function sweepForms(admin: SupabaseClient): Promise<number> {
     if (!page) continue;
     const last = integ.lead_sweep_at ? new Date(integ.lead_sweep_at).getTime() : 0;
     if (Date.now() - last < SWEEP_EVERY_MS) continue;
-
-    const startedAt = new Date().toISOString();
-    // One hour of overlap: a lead created just before the last sweep but indexed after it is not missed
-    const since = Math.floor((last ? last - 3600_000 : Date.now() - SWEEP_FIRST_DAYS * 86400_000) / 1000);
-    const token = await integrationToken(admin, integ.id);
-
-    const forms = await graphAll<{ id: string }>(`${GRAPH}/${page}/leadgen_forms?fields=id&limit=100`, token);
-    for (const form of forms) {
-      const filtering = encodeURIComponent(JSON.stringify([{ field: "time_created", operator: "GREATER_THAN", value: since }]));
-      const leads = await graphAll<GraphLead>(`${GRAPH}/${form.id}/leads?fields=${LEAD_FIELDS}&filtering=${filtering}&limit=100`, token);
-      if (leads.length === 0) continue;
-      const ids = leads.map((l) => String(l.id));
-      const { data: known } = await admin.from("crm_lead_intake").select("external_id, status")
-        .eq("provider", "meta").in("external_id", ids);
-      const done = new Set(((known ?? []) as { external_id: string; status: string }[])
-        .filter((k) => k.status !== "بانتظار الجلب" && k.status !== "خطأ").map((k) => k.external_id));
-      for (const lead of leads) {
-        if (!lead.id || done.has(String(lead.id))) continue;
-        const v: LeadChange = { leadgen_id: String(lead.id), page_id: page, form_id: form.id, ad_id: lead.ad_id };
-        const row = await storeEvent(admin, { ...v, created_time: lead.created_time ? Math.floor(new Date(lead.created_time).getTime() / 1000) : undefined });
-        if (!row) continue;
-        await processRow(admin, row, v, lead);
-        written++;
-      }
+    // A failed sweep (e.g. the token lacks leads_retrieval / pages_manage_ads) is not retried every 15 minutes:
+    // once an hour per integration, and each failure is a visible row in mkt_event_errors
+    if (await sweepFailedRecently(admin, integ.id)) continue;
+    try {
+      written += await sweepIntegration(admin, integ, page, last);
+    } catch (e) {
+      errors.push(`${page}: ${msg(e)}`);
+      await logError(admin, `كنس النماذج: ${msg(e)}`, { stage: "sweep", integration: integ.id, page_id: page });
     }
-    await admin.from("mkt_integrations").update({ lead_sweep_at: startedAt }).eq("id", integ.id);
   }
+  return written;
+}
+
+async function sweepFailedRecently(admin: SupabaseClient, integrationId: string): Promise<boolean> {
+  const { data } = await admin.from("mkt_event_errors").select("id")
+    .eq("source", "meta-leads").eq("context->>stage", "sweep").eq("context->>integration", integrationId)
+    .gte("at", new Date(Date.now() - SWEEP_EVERY_MS).toISOString()).limit(1);
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
+// One integration (one page): its forms, their leads since the last sweep. Throws on a Graph/permission error.
+async function sweepIntegration(admin: SupabaseClient, integ: Integration, page: string, last: number): Promise<number> {
+  let written = 0;
+  const startedAt = new Date().toISOString();
+  // One hour of overlap: a lead created just before the last sweep but indexed after it is not missed
+  const since = Math.floor((last ? last - 3600_000 : Date.now() - SWEEP_FIRST_DAYS * 86400_000) / 1000);
+  const token = await integrationToken(admin, integ.id);
+
+  const forms = await graphAll<{ id: string }>(`${GRAPH}/${page}/leadgen_forms?fields=id&limit=100`, token);
+  for (const form of forms) {
+    const filtering = encodeURIComponent(JSON.stringify([{ field: "time_created", operator: "GREATER_THAN", value: since }]));
+    const leads = await graphAll<GraphLead>(`${GRAPH}/${form.id}/leads?fields=${LEAD_FIELDS}&filtering=${filtering}&limit=100`, token);
+    if (leads.length === 0) continue;
+    const ids = leads.map((l) => String(l.id));
+    const { data: known } = await admin.from("crm_lead_intake").select("external_id, status")
+      .eq("provider", "meta").in("external_id", ids);
+    const done = new Set(((known ?? []) as { external_id: string; status: string }[])
+      .filter((k) => k.status !== "بانتظار الجلب" && k.status !== "خطأ").map((k) => k.external_id));
+    for (const lead of leads) {
+      if (!lead.id || done.has(String(lead.id))) continue;
+      const v: LeadChange = { leadgen_id: String(lead.id), page_id: page, form_id: form.id, ad_id: lead.ad_id };
+      const row = await storeEvent(admin, { ...v, created_time: lead.created_time ? Math.floor(new Date(lead.created_time).getTime() / 1000) : undefined });
+      if (!row) continue;
+      await processRow(admin, row, v, lead);
+      written++;
+    }
+  }
+  // Only after every form was read: a failure part-way leaves lead_sweep_at as it was, so the next sweep re-reads the window
+  await admin.from("mkt_integrations").update({ lead_sweep_at: startedAt }).eq("id", integ.id);
   return written;
 }
 

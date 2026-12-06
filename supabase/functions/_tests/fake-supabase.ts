@@ -24,7 +24,21 @@ const DEFAULTS: Record<string, () => Row> = {
     last_user_msg_at: null, last_bot_msg_at: null, handed_off_at: null,
   }),
   social_agent_messages: () => ({ external_mid: null, tool_calls: null, model: null, tokens_in: null, tokens_out: null }),
+  crm_lead_intake: () => ({
+    status: "جديد", attempts: 0, name: null, phone: null, email: null, client_id: null, last_error: null,
+    next_retry_at: null, received_at: new Date().toISOString(), raw: {}, channel: null, form_ref: null, ad_ref: null,
+  }),
+  mkt_event_errors: () => ({ at: new Date().toISOString(), context: null }),
 };
+
+/** قيمة عمود، أو مسار jsonb بصيغة PostgREST «col->>key» */
+function valueAt(r: Row, col: string): unknown {
+  const [base, key] = col.split("->>");
+  if (key === undefined) return r[base];
+  const obj = r[base] as Record<string, unknown> | null | undefined;
+  const v = obj?.[key];
+  return v === undefined || v === null ? null : String(v);
+}
 
 export class FakeDb {
   tables: Record<string, Row[]> = {};
@@ -113,11 +127,11 @@ class Query implements PromiseLike<Result> {
     this.op = "upsert"; this.payload = p; this.upsertOpts = opts; return this;
   }
   update(p: Row) { this.op = "update"; this.payload = p; return this; }
-  eq(col: string, v: unknown) { this.filters.push((r) => r[col] === v); return this; }
-  in(col: string, vs: unknown[]) { this.filters.push((r) => vs.includes(r[col])); return this; }
-  is(col: string, v: unknown) { this.filters.push((r) => (r[col] ?? null) === v); return this; }
-  gte(col: string, v: string) { this.filters.push((r) => String(r[col] ?? "") >= v); return this; }
-  lt(col: string, v: unknown) { this.filters.push((r) => (r[col] as number) < (v as number)); return this; }
+  eq(col: string, v: unknown) { this.filters.push((r) => valueAt(r, col) === v); return this; }
+  in(col: string, vs: unknown[]) { this.filters.push((r) => vs.includes(valueAt(r, col))); return this; }
+  is(col: string, v: unknown) { this.filters.push((r) => (valueAt(r, col) ?? null) === v); return this; }
+  gte(col: string, v: string) { this.filters.push((r) => String(valueAt(r, col) ?? "") >= v); return this; }
+  lt(col: string, v: unknown) { this.filters.push((r) => (valueAt(r, col) as number) < (v as number)); return this; }
   order(col: string, opts: { ascending?: boolean } = {}) { this.orderBy = { col, asc: opts.ascending !== false }; return this; }
   limit(n: number) { this.max = n; return this; }
   maybeSingle() { this.mode = "maybe"; return this; }

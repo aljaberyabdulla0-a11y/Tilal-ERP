@@ -1,0 +1,530 @@
+// ============================================================
+// social-agent — an AI agent that replies to Messenger and Instagram messages on Tilal's pages (Tilal, Lamac, ...)
+//
+// The path:
+//   Meta (Webhook: messages) ──► this function ──► social_agent_threads / social_agent_messages
+//                                      │
+//                                      ├─► Claude (the page's identity + its knowledge base + the conversation) ──► reply to the customer
+//                                      │
+//                                      └─► tool save_lead ──► crm_lead_intake (provider 'social_agent') ──► intake_lead()
+//                                                               normalisation + duplicates + distribution (social media ← Malak) + notification
+//
+// No new path to clients: the same gateway as meta-leads.
+//
+// Rules:
+//   • A page not registered in social_agent_pages (or inactive) gets no reply.
+//   • status = 'human' on the conversation ⇒ the Agent goes quiet. It switches automatically when an employee replies from the page inbox
+//     (an echo message without app_id), or when the Agent itself hands over (handoff_to_human).
+//   • Instagram echoes of the Agent's own replies arrive without app_id too: an echo whose text matches a recent
+//     Agent reply in the same thread is ignored (it is not an employee taking over).
+//   • The Agent answers only from social_agent_kb. What isn't there ⇒ it says the team will clarify and asks for the number.
+//   • The customer sends several messages in a row: we wait a few seconds; if a newer message arrives, its call is the one that replies.
+//   • Meta resends events: external_mid is unique so the message isn't processed twice.
+//   • Errors don't stop the response (200 always after the signature) — they're logged in mkt_event_errors source 'social-agent'.
+//
+// Variables: META_APP_SECRET, META_VERIFY_TOKEN, ANTHROPIC_API_KEY + the automatic ones.
+// Deploy:    verify_jwt = false (Meta doesn't send a JWT; the signature is X-Hub-Signature-256).
+// Meta link: https://edgblrqkushnznhmuxln.supabase.co/functions/v1/social-agent
+//            Messenger fields: messages, messaging_postbacks · Instagram: messages
+// ============================================================
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+
+const GRAPH = "https://graph.facebook.com/v21.0";
+const ANTHROPIC = "https://api.anthropic.com/v1/messages";
+const DEBOUNCE_MS = 4000;
+const ECHO_WAIT_MS = 5000;
+const MAX_TOOL_ROUNDS = 4;
+
+type Platform = "messenger" | "instagram";
+type Page = {
+  page_id: string; ig_account_id: string | null; brand_name: string; persona: string | null;
+  project_ids: string[] | null; default_project_id: string | null; integration_id: string | null;
+  assign_to: string | null; is_active: boolean;
+};
+type Thread = {
+  id: string; platform: Platform; page_id: string; user_ref: string; user_name: string | null;
+  status: "bot" | "human" | "closed"; project_id: string | null; lead_intake_id: string | null; client_id: string | null;
+};
+type MetaMessaging = {
+  sender?: { id?: string }; recipient?: { id?: string }; timestamp?: number;
+  message?: { mid?: string; text?: string; is_echo?: boolean; app_id?: number; attachments?: { type?: string }[]; quick_reply?: { payload?: string } };
+  postback?: { mid?: string; title?: string; payload?: string };
+};
+type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
+type Msg = { role: "user" | "assistant"; content: string | ContentBlock[] };
+
+// deno-lint-ignore no-explicit-any
+declare const EdgeRuntime: { waitUntil(p: Promise<any>): void } | undefined;
+
+// ============================================================ entry
+Deno.serve(async (req) => {
+  const url = new URL(req.url);
+
+  if (req.method === "GET") {
+    const ok = url.searchParams.get("hub.mode") === "subscribe"
+      && Deno.env.get("META_VERIFY_TOKEN")
+      && url.searchParams.get("hub.verify_token") === Deno.env.get("META_VERIFY_TOKEN");
+    return ok ? new Response(url.searchParams.get("hub.challenge") ?? "", { status: 200 }) : new Response("forbidden", { status: 403 });
+  }
+  if (req.method !== "POST") return new Response("POST only", { status: 405 });
+
+  const raw = await req.text();
+  const secret = Deno.env.get("META_APP_SECRET");
+  if (!secret || !(await validSignature(raw, req.headers.get("x-hub-signature-256"), secret))) {
+    return new Response("invalid signature", { status: 401 });
+  }
+
+  let body: { object?: string; entry?: { id?: string; messaging?: MetaMessaging[] }[] };
+  try { body = JSON.parse(raw); } catch { return new Response("ok", { status: 200 }); }
+
+  const platform: Platform | null = body.object === "page" ? "messenger" : body.object === "instagram" ? "instagram" : null;
+  if (!platform) return new Response("ok", { status: 200 });
+
+  const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+    auth: { persistSession: false },
+  });
+
+  // Meta wants a fast response; Claude's work goes on after the response
+  const work = (async () => {
+    for (const entry of body.entry ?? []) {
+      for (const ev of entry.messaging ?? []) {
+        try {
+          await handleEvent(admin, platform, String(entry.id ?? ""), ev);
+        } catch (e) {
+          await logError(admin, e instanceof Error ? e.message : String(e), { platform, entry: entry.id, mid: ev.message?.mid });
+        }
+      }
+    }
+  })();
+  if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work); else await work;
+
+  return new Response("ok", { status: 200 });
+});
+
+// ============================================================ one event
+async function handleEvent(admin: SupabaseClient, platform: Platform, entryId: string, ev: MetaMessaging) {
+  const page = await findPage(admin, platform, entryId);
+  if (!page || !page.is_active) return;
+
+  const msg = ev.message;
+  const isEcho = !!msg?.is_echo;
+  // In an echo the sender is the page and the recipient is the customer
+  const userRef = String((isEcho ? ev.recipient?.id : ev.sender?.id) ?? "");
+  if (!userRef) return;
+
+  // An employee replied by hand from the page inbox (an echo without app_id) ⇒ the conversation becomes theirs and the Agent goes quiet
+  if (isEcho) {
+    if (!msg?.app_id) {
+      const thread = await upsertThread(admin, platform, page.page_id, userRef);
+      // Instagram echoes of the Agent's own replies carry no app_id either — don't treat them as an employee
+      if (await isOwnReply(admin, thread.id, msg?.text ?? "")) return;
+      if (thread.status === "bot") {
+        await admin.from("social_agent_threads").update({ status: "human" }).eq("id", thread.id);
+      }
+      if (msg?.mid) {
+        await admin.from("social_agent_messages")
+          .upsert({ thread_id: thread.id, direction: "out", external_mid: msg.mid, body: msg.text ?? "[رد موظف]", model: "human" },
+                  { onConflict: "external_mid", ignoreDuplicates: true });
+      }
+    }
+    return;
+  }
+
+  const mid = msg?.mid ?? ev.postback?.mid ?? null;
+  const text = msg?.text ?? msg?.quick_reply?.payload ?? ev.postback?.title ?? describeAttachments(msg?.attachments);
+  if (!text) return;
+
+  const thread = await upsertThread(admin, platform, page.page_id, userRef);
+
+  // The message once only (Meta resends)
+  const { data: inserted, error } = await admin.from("social_agent_messages")
+    .insert({ thread_id: thread.id, direction: "in", external_mid: mid, body: text })
+    .select("id").maybeSingle();
+  if (error) {
+    if (error.code === "23505") return;
+    throw new Error(`حفظ الرسالة: ${error.message}`);
+  }
+  await admin.from("social_agent_threads").update({ last_user_msg_at: new Date().toISOString() }).eq("id", thread.id);
+
+  if (thread.status !== "bot") return;
+  const settings = await loadSettings(admin);
+  if (settings.enabled === false) return;
+
+  // Debounce: if a newer message arrives in the meantime, its call replies to everything
+  await sleep(DEBOUNCE_MS);
+  const { data: latest } = await admin.from("social_agent_messages")
+    .select("id").eq("thread_id", thread.id).eq("direction", "in")
+    .order("created_at", { ascending: false }).limit(1).maybeSingle();
+  if ((latest as { id: string } | null)?.id !== (inserted as { id: string } | null)?.id) return;
+
+  // The thread may have become human during the wait
+  const { data: fresh } = await admin.from("social_agent_threads").select("*").eq("id", thread.id).single();
+  if ((fresh as Thread).status !== "bot") return;
+
+  if (!thread.user_name) {
+    const name = await fetchProfileName(admin, page, platform, userRef);
+    if (name) {
+      await admin.from("social_agent_threads").update({ user_name: name }).eq("id", thread.id);
+      (fresh as Thread).user_name = name;
+    }
+  }
+
+  await respond(admin, page, fresh as Thread, settings);
+}
+
+// An echo is ours if its text is part of an Agent reply saved in this thread in the last few minutes.
+// The echo can arrive before the reply row is saved, so wait a little first.
+async function isOwnReply(admin: SupabaseClient, threadId: string, text: string): Promise<boolean> {
+  const t = text.trim();
+  if (!t) return false;
+  await sleep(ECHO_WAIT_MS);
+  const since = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const { data } = await admin.from("social_agent_messages").select("body, model")
+    .eq("thread_id", threadId).eq("direction", "out").gte("created_at", since)
+    .order("created_at", { ascending: false }).limit(10);
+  return ((data ?? []) as { body: string; model: string | null }[])
+    .some((r) => r.model !== "human" && (r.body ?? "").includes(t));
+}
+
+// ============================================================ Claude
+async function respond(admin: SupabaseClient, page: Page, thread: Thread, settings: Record<string, unknown>) {
+  const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
+  if (!apiKey) throw new Error("ANTHROPIC_API_KEY غير مضبوط");
+
+  const projects = await loadProjects(admin, page);
+  const system = await buildSystemPrompt(admin, page, thread, projects);
+  const history = await loadHistory(admin, thread.id, Number(settings.max_history ?? 20));
+  const model = String(settings.model ?? "claude-sonnet-5-5");
+
+  const messages: Msg[] = history;
+  const toolLog: unknown[] = [];
+  let tokensIn = 0, tokensOut = 0;
+  let reply = "";
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    const res = await fetch(ANTHROPIC, {
+      method: "POST",
+      headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model, max_tokens: 800, system, tools: TOOLS(projects), messages }),
+    });
+    const out = await res.json() as {
+      content?: ContentBlock[]; stop_reason?: string; usage?: { input_tokens?: number; output_tokens?: number };
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(`Claude ${res.status}: ${out.error?.message ?? "خطأ"}`);
+    tokensIn += out.usage?.input_tokens ?? 0;
+    tokensOut += out.usage?.output_tokens ?? 0;
+
+    const content = out.content ?? [];
+    reply = content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n").trim();
+    const calls = content.filter((b) => b.type === "tool_use") as Extract<ContentBlock, { type: "tool_use" }>[];
+    if (out.stop_reason !== "tool_use" || calls.length === 0) break;
+
+    messages.push({ role: "assistant", content });
+    const results: ContentBlock[] = [];
+    for (const call of calls) {
+      const r = await runTool(admin, page, thread, projects, call.name, call.input, settings);
+      toolLog.push({ name: call.name, input: call.input, result: r.content, error: r.is_error ?? false });
+      results.push({ type: "tool_result", tool_use_id: call.id, content: r.content, ...(r.is_error ? { is_error: true } : {}) });
+    }
+    messages.push({ role: "user", content: results });
+  }
+
+  if (!reply) return;
+  await sendText(admin, page, thread, reply);
+  await admin.from("social_agent_messages").insert({
+    thread_id: thread.id, direction: "out", body: reply, model,
+    tool_calls: toolLog.length ? toolLog : null, tokens_in: tokensIn, tokens_out: tokensOut,
+  });
+  await admin.from("social_agent_threads").update({ last_bot_msg_at: new Date().toISOString() }).eq("id", thread.id);
+}
+
+type ProjectRef = { id: string; name: string };
+
+async function buildSystemPrompt(admin: SupabaseClient, page: Page, thread: Thread, projects: ProjectRef[]): Promise<string> {
+  // The page's knowledge: its projects only. General entries (project_id null) are for a page not restricted to projects (Tilal)
+  let q = admin.from("social_agent_kb").select("project_id, topic, content").eq("is_active", true);
+  q = page.project_ids?.length ? q.in("project_id", page.project_ids) : q;
+  const { data: kb } = await q.order("topic");
+  const name = new Map(projects.map((p) => [p.id, p.name]));
+  const groups = new Map<string, string[]>();
+  for (const row of (kb ?? []) as { project_id: string | null; topic: string; content: string }[]) {
+    const key = row.project_id ? (name.get(row.project_id) ?? "مشروع") : "عن الشركة";
+    if (row.project_id && !name.has(row.project_id)) continue;   // a project outside the page's scope
+    groups.set(key, [...(groups.get(key) ?? []), `• ${row.topic}: ${row.content}`]);
+  }
+  const knowledge = [...groups].map(([k, v]) => `## ${k}\n${v.join("\n")}`).join("\n\n") || "(لا توجد معلومات مسجّلة بعد)";
+
+  const leadState = thread.lead_intake_id
+    ? "رقم هذا الزبون محفوظ مسبقاً وتم تحويله لفريق المبيعات. لا تطلب الرقم مرة ثانية؛ جاوب أسئلته وطمّنه أن الفريق راح يتواصل."
+    : "لم نأخذ رقم هذا الزبون بعد.";
+
+  return `أنت موظف خدمة عملاء على صفحة «${page.brand_name}» في ${thread.platform === "instagram" ? "إنستغرام" : "فيسبوك ماسنجر"}.
+${thread.user_name ? `اسم الزبون في حسابه: ${thread.user_name}.` : ""}
+
+# الهدف
+1. ترحّب بالزبون وتجاوب على أسئلته عن ${projects.length === 1 ? `مشروع ${projects[0].name}` : "المشاريع"} من المعلومات أدناه فقط.
+2. تفهم شنو يدوّر عليه: نوع الوحدة، المساحة، الميزانية، كاش أو أقساط، ومتى ناوي يشتري.
+3. تاخذ اسمه ورقم موبايله (عراقي) بطريقة طبيعية — مثلاً «حتى المختص يتصل بيك ويفصّلك كل شي» — وتحفظه بأداة save_lead.
+
+# الأسلوب
+- لهجة عراقية بغدادية مهذبة وقريبة. رسائل قصيرة (سطرين إلى أربعة). سؤال واحد بكل رسالة.
+- إذا كتب الزبون بالإنكليزي أو بلهجة ثانية، جاوبه بنفس لغته.
+- بلا مبالغة وبلا وعود. إيموجي قليل جداً.
+
+# حدود لا تتجاوزها
+- لا تذكر أي سعر أو مساحة أو خطة دفع أو موعد تسليم غير مكتوب حرفياً بالمعلومات أدناه. إذا ما موجود: «هذي التفاصيل يوضحها لك المختص» واطلب الرقم.
+- لا تثبّت حجز، ولا تعطي خصم، ولا تتفاوض على السعر.
+- تكلم فقط عن ${projects.length ? projects.map((p) => p.name).join("، ") : "مشاريع الشركة"}. أي موضوع خارج العقار والصفحة اعتذر عنه بلطف.
+- إذا الزبون طلب يحچي ويه موظف، أو عنده شكوى، أو زعلان، أو سؤاله يحتاج إنسان: استخدم handoff_to_human.
+- لا تقول إنك ذكاء اصطناعي إلا إذا سألك مباشرة؛ إذا سأل جاوب بصدق إنك مساعد آلي للصفحة وإن الموظفين يتابعون.
+- لا تطلب أي معلومات حساسة غير الاسم والرقم.
+
+# حالة الزبون
+${leadState}
+
+${page.persona ? `# تعليمات خاصة بهذه الصفحة\n${page.persona}\n` : ""}
+# المعلومات المعتمدة
+${knowledge}`;
+}
+
+function TOOLS(projects: ProjectRef[]) {
+  return [
+    {
+      name: "save_lead",
+      description: "يحفظ الزبون ويحوّله لفريق المبيعات. استخدمه حالما يعطيك الزبون رقم موبايله. بعد النجاح أخبر الزبون أن المختص راح يتواصل وياه.",
+      input_schema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "اسم الزبون كما ذكره، أو اسم حسابه إن لم يذكر" },
+          phone: { type: "string", description: "رقم الموبايل كما كتبه الزبون" },
+          project: projects.length
+            ? { type: "string", enum: projects.map((p) => p.name), description: "المشروع الذي يسأل عنه" }
+            : { type: "string", description: "المشروع الذي يسأل عنه" },
+          summary: { type: "string", description: "ملخص قصير لما يريده: نوع الوحدة، المساحة، الميزانية، طريقة الدفع، التوقيت، أفضل وقت للاتصال" },
+        },
+        required: ["phone", "summary"],
+      },
+    },
+    {
+      name: "handoff_to_human",
+      description: "يحوّل المحادثة لموظف ويوقف ردودك الآلية فيها. لطلب موظف صراحة، أو شكوى، أو موضوع يحتاج إنسان.",
+      input_schema: {
+        type: "object",
+        properties: { reason: { type: "string", description: "سبب التحويل بجملة" } },
+        required: ["reason"],
+      },
+    },
+  ];
+}
+
+async function runTool(
+  admin: SupabaseClient, page: Page, thread: Thread, projects: ProjectRef[],
+  name: string, input: Record<string, unknown>, settings: Record<string, unknown>,
+): Promise<{ content: string; is_error?: boolean }> {
+  if (name === "save_lead") {
+    const phoneRaw = toLatinDigits(String(input.phone ?? ""));
+    const { data: key } = await admin.rpc("normalize_iraqi_phone", { p: phoneRaw });
+    if (!key) return { content: "الرقم غير صالح كرقم موبايل عراقي. اطلب من الزبون يتأكد منه (مثال: 07701234567).", is_error: true };
+
+    const project = projects.find((p) => p.name === input.project)
+      ?? projects.find((p) => p.id === page.default_project_id)
+      ?? (projects.length === 1 ? projects[0] : null);
+    const summary = String(input.summary ?? "").slice(0, 1500);
+    const transcript = await recentTranscript(admin, thread.id);
+
+    const { data: intake, error } = await admin.from("crm_lead_intake").insert({
+      provider: "social_agent",
+      external_id: `${thread.id}:${key}`,      // one lead per (conversation, number)
+      name: String(input.name ?? thread.user_name ?? "").trim() || null,
+      phone: phoneRaw,
+      channel: thread.platform,
+      source_ref: "سوشيل ميديا",
+      medium: "dm",
+      project_id: project?.id ?? null,
+      assign_to: page.assign_to,
+      message: `من ${page.brand_name} — ${thread.platform === "instagram" ? "إنستغرام" : "ماسنجر"}\n${summary}\n\n— آخر المحادثة —\n${transcript}`,
+      raw: {
+        utm: { utm_source: thread.platform, utm_medium: "dm" },
+        agent: { thread_id: thread.id, page_id: page.page_id, user_ref: thread.user_ref, summary },
+      },
+    }).select("id").single();
+
+    if (error) {
+      if (error.code === "23505") return { content: "هذا الرقم محفوظ مسبقاً من هذه المحادثة وتم تحويله. طمّن الزبون أن الفريق راح يتواصل." };
+      throw new Error(`حفظ الليد: ${error.message}`);
+    }
+    const intakeId = (intake as { id: string }).id;
+    const { data: clientId, error: e2 } = await admin.rpc("intake_lead", { p_intake_id: intakeId });
+    if (e2) await logError(admin, `تحويل الليد: ${e2.message}`, { intake: intakeId });
+
+    await admin.from("social_agent_threads").update({
+      lead_intake_id: intakeId, client_id: clientId ?? null, project_id: project?.id ?? thread.project_id,
+      handed_off_at: new Date().toISOString(),
+    }).eq("id", thread.id);
+    thread.lead_intake_id = intakeId;
+
+    return { content: "تم الحفظ والتحويل لفريق المبيعات. أخبر الزبون باختصار أن المختص راح يتواصل وياه قريباً، واسأله إذا عنده سؤال ثاني." };
+  }
+
+  if (name === "handoff_to_human") {
+    await admin.from("social_agent_threads").update({ status: "human" }).eq("id", thread.id);
+    thread.status = "human";
+    await notifyHandoff(admin, page, thread, String(input.reason ?? ""), settings);
+    return { content: "تم التحويل لموظف. قل للزبون بجملة وحدة إن زميلك راح يكمل وياه هنا بأقرب وقت. لا تكمل المحادثة بعدها." };
+  }
+
+  return { content: `أداة غير معروفة: ${name}`, is_error: true };
+}
+
+// ============================================================ Meta
+async function sendText(admin: SupabaseClient, page: Page, thread: Thread, text: string) {
+  const token = await pageToken(admin, page);
+  const limit = thread.platform === "instagram" ? 1000 : 2000;
+  for (const part of splitText(text, limit)) {
+    const res = await fetch(`${GRAPH}/${page.page_id}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient: { id: thread.user_ref }, messaging_type: "RESPONSE", message: { text: part } }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({})) as { error?: { message?: string } };
+      throw new Error(`Meta إرسال ${res.status}: ${err.error?.message ?? ""}`);
+    }
+  }
+}
+
+async function fetchProfileName(admin: SupabaseClient, page: Page, platform: Platform, userRef: string): Promise<string | null> {
+  try {
+    const token = await pageToken(admin, page);
+    const fields = platform === "instagram" ? "name,username" : "first_name,last_name";
+    const res = await fetch(`${GRAPH}/${userRef}?fields=${fields}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) return null;
+    const p = await res.json() as { name?: string; username?: string; first_name?: string; last_name?: string };
+    return (p.name || [p.first_name, p.last_name].filter(Boolean).join(" ") || p.username || "").trim() || null;
+  } catch { return null; }
+}
+
+const tokenCache = new Map<string, string>();
+async function pageToken(admin: SupabaseClient, page: Page): Promise<string> {
+  if (!page.integration_id) throw new Error(`الصفحة ${page.brand_name} بلا تكامل — اربطها برمز الصفحة`);
+  const cached = tokenCache.get(page.integration_id);
+  if (cached) return cached;
+  const { data } = await admin.rpc("mkt_integration_secret", { p_integration: page.integration_id });
+  if (!data) throw new Error(`تكامل ${page.brand_name} بلا رمز صفحة`);
+  tokenCache.set(page.integration_id, String(data));
+  return String(data);
+}
+
+// ============================================================ data
+async function findPage(admin: SupabaseClient, platform: Platform, entryId: string): Promise<Page | null> {
+  const col = platform === "instagram" ? "ig_account_id" : "page_id";
+  const { data } = await admin.from("social_agent_pages").select("*").eq(col, entryId).maybeSingle();
+  return (data as Page | null) ?? null;
+}
+
+async function upsertThread(admin: SupabaseClient, platform: Platform, pageId: string, userRef: string): Promise<Thread> {
+  await admin.from("social_agent_threads")
+    .upsert({ platform, page_id: pageId, user_ref: userRef }, { onConflict: "platform,page_id,user_ref", ignoreDuplicates: true });
+  const { data, error } = await admin.from("social_agent_threads").select("*")
+    .eq("platform", platform).eq("page_id", pageId).eq("user_ref", userRef).single();
+  if (error) throw new Error(`المحادثة: ${error.message}`);
+  return data as Thread;
+}
+
+async function loadSettings(admin: SupabaseClient): Promise<Record<string, unknown>> {
+  const { data } = await admin.from("social_agent_settings").select("key, value");
+  return Object.fromEntries(((data ?? []) as { key: string; value: unknown }[]).map((r) => [r.key, r.value]));
+}
+
+async function loadProjects(admin: SupabaseClient, page: Page): Promise<ProjectRef[]> {
+  let q = admin.from("projects").select("id, name").eq("status", "نشط");
+  if (page.project_ids?.length) q = q.in("id", page.project_ids);
+  const { data } = await q.order("name");
+  return (data ?? []) as ProjectRef[];
+}
+
+async function loadHistory(admin: SupabaseClient, threadId: string, max: number): Promise<Msg[]> {
+  const { data } = await admin.from("social_agent_messages").select("direction, body")
+    .eq("thread_id", threadId).order("created_at", { ascending: false }).limit(max);
+  const rows = ((data ?? []) as { direction: "in" | "out"; body: string }[]).reverse();
+  // Claude wants alternation starting with user: merge consecutive messages and drop a leading assistant
+  const msgs: Msg[] = [];
+  for (const r of rows) {
+    const role = r.direction === "in" ? "user" : "assistant";
+    const last = msgs[msgs.length - 1];
+    if (last && last.role === role) last.content = `${last.content}\n${r.body}`;
+    else msgs.push({ role, content: r.body });
+  }
+  while (msgs.length && msgs[0].role !== "user") msgs.shift();
+  return msgs;
+}
+
+async function recentTranscript(admin: SupabaseClient, threadId: string): Promise<string> {
+  const { data } = await admin.from("social_agent_messages").select("direction, body")
+    .eq("thread_id", threadId).order("created_at", { ascending: false }).limit(10);
+  return ((data ?? []) as { direction: string; body: string }[]).reverse()
+    .map((m) => `${m.direction === "in" ? "الزبون" : "الصفحة"}: ${m.body}`).join("\n").slice(0, 2500);
+}
+
+async function notifyHandoff(admin: SupabaseClient, page: Page, thread: Thread, reason: string, settings: Record<string, unknown>) {
+  const empId = page.assign_to ?? (settings.handoff_employee_id ? String(settings.handoff_employee_id) : null);
+  if (!empId) return;
+  const { data: emp } = await admin.from("employees").select("user_id").eq("id", empId).maybeSingle();
+  const userId = (emp as { user_id: string | null } | null)?.user_id;
+  if (!userId) return;
+  await admin.from("notifications").insert({
+    user_id: userId,
+    title: `محادثة تحتاج موظف — ${page.brand_name}`,
+    body: `${thread.user_name ?? "زبون"} على ${thread.platform === "instagram" ? "إنستغرام" : "ماسنجر"}: ${reason}`.slice(0, 500),
+    kind: "عام", priority: "عالية", category: "social_agent",
+    entity_type: "social_agent_thread", entity_id: thread.id,
+  });
+}
+
+// ============================================================ helpers
+function describeAttachments(att?: { type?: string }[]): string | null {
+  if (!att?.length) return null;
+  const kinds: Record<string, string> = { image: "صورة", audio: "رسالة صوتية", video: "فيديو", file: "ملف", sticker: "ملصق" };
+  return `[أرسل الزبون ${att.map((a) => kinds[a.type ?? ""] ?? "مرفق").join(" و")} — لا تستطيع فتحها؛ اطلب منه يكتب سؤاله]`;
+}
+
+function toLatinDigits(s: string): string {
+  return s.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660)).replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+function splitText(text: string, limit: number): string[] {
+  if (text.length <= limit) return [text];
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit / 2) cut = rest.lastIndexOf(" ", limit);
+    if (cut < limit / 2) cut = limit;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function validSignature(body: string, header: string | null, secret: string): Promise<boolean> {
+  if (!header?.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
+  const hex = Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+  const given = header.slice(7);
+  if (given.length !== hex.length) return false;
+  let diff = 0;
+  for (let i = 0; i < hex.length; i++) diff |= hex.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
+}
+
+async function logError(admin: SupabaseClient, message: string, context: Record<string, unknown>) {
+  await admin.from("mkt_event_errors").insert({ source: "social-agent", message: message.slice(0, 1000), context });
+}

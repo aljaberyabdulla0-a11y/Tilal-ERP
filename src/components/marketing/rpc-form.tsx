@@ -11,11 +11,13 @@ import { friendlyError, type FieldSpec } from "./record-form";
 // مفتاح التكامل. الدالّة تتحقّق وتقرّر؛ النموذج يجمع ويعرض الرفض.
 // ============================================================
 export default function RpcForm({
-  fn, fields, fixed = {}, submitLabel = "نفّذ", openLabel, compact = false, resultMessage,
+  fn, fields, fixed = {}, initial = {}, submitLabel = "نفّذ", openLabel, compact = false, resultMessage,
 }: {
   fn: string;
   fields: FieldSpec[];
   fixed?: Record<string, unknown>;
+  /** Starting values for the fields (editable). Defaults to empty */
+  initial?: Record<string, string>;
   submitLabel?: string;
   openLabel?: string;
   compact?: boolean;
@@ -25,7 +27,7 @@ export default function RpcForm({
   const router = useRouter();
   const [open, setOpen] = useState(!openLabel);
   const [vals, setVals] = useState<Record<string, string>>(
-    () => Object.fromEntries(fields.map((f) => [f.name, ""])) as Record<string, string>
+    () => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? ""])) as Record<string, string>
   );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -48,8 +50,12 @@ export default function RpcForm({
     setBusy(true);
     const { data, error } = await createClient().rpc(fn, args);
     setBusy(false);
-    if (error) return setErr(friendlyError(error.message, error.code));
-    setVals(Object.fromEntries(fields.map((f) => [f.name, ""])));
+    if (error) {
+      // A secret does not stay in the form after a refusal: it is entered again
+      if (fields.some((f) => f.secret)) setVals((p) => ({ ...p, ...Object.fromEntries(fields.filter((f) => f.secret).map((f) => [f.name, ""])) }));
+      return setErr(friendlyError(error.message, error.code));
+    }
+    setVals(Object.fromEntries(fields.map((f) => [f.name, f.secret ? "" : initial[f.name] ?? ""])));
     if (resultMessage) setMsg(resultMessage.replace("{result}", typeof data === "object" ? JSON.stringify(data) : String(data ?? "")));
     if (openLabel && !resultMessage) setOpen(false);
     router.refresh();
@@ -81,7 +87,8 @@ export default function RpcForm({
               <textarea value={vals[f.name]} onChange={(e) => setVals({ ...vals, [f.name]: e.target.value })} rows={3} className={inp} placeholder={f.placeholder} />
             ) : (
               <input
-                type={f.type === "number" ? "number" : f.type === "date" ? "date" : f.type === "datetime" ? "datetime-local" : "text"}
+                type={f.secret ? "password" : f.type === "number" ? "number" : f.type === "date" ? "date" : f.type === "datetime" ? "datetime-local" : "text"}
+                autoComplete={f.secret ? "new-password" : undefined} spellCheck={f.secret ? false : undefined}
                 value={vals[f.name]} onChange={(e) => setVals({ ...vals, [f.name]: e.target.value })}
                 dir={f.ltr || f.type === "number" || f.type === "date" ? "ltr" : undefined} placeholder={f.placeholder} className={inp} />
             )}

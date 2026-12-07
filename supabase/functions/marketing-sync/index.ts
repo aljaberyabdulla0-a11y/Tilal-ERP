@@ -12,6 +12,12 @@
 //   { mode: "subscribe_page", integration_id } — اشتراك صفحة التكامل بليدات
 //                                          النماذج (leadgen)، لمدير التسويق
 //
+// 246: the integration must be active and not a candidate, in every mode (refusal()). This is checked HERE,
+// on the row read with service_role, before mkt_sync_begin, Vault (mkt_integration_secret) or any request to Meta.
+// Hiding the buttons in the UI is not the protection. A direct API request with a candidate's or a disabled
+// integration's id gets 403 with nothing read or sent. Before 246 is applied (no is_candidate column) the
+// field is undefined and only is_active applies, as before.
+//
 // الموصّل الجاهز: Meta (رؤى الإعلانات اليومية لآخر ٧ أيام على مستوى
 // الإعلان). يُنشئ الحملات الإعلانية ومجموعاتها وإعلاناتها في
 // mkt_ad_objects، ويربط الحملة الإعلانية بحملة تلال حين يكون رمز حملة
@@ -44,7 +50,17 @@ type Integration = {
   id: string; provider: string; name: string; account_ref: string | null; account_id: string | null; page_ref: string | null;
   sync_frequency: string; mapping: { usd_rate?: number; campaigns?: Record<string, string> } | null; is_active: boolean;
   last_sync_at: string | null;
+  is_candidate?: boolean | null;   // 246
 };
+
+const MODES = new Set(["manual", "scheduled", "subscribe_page"]);
+
+/** Why this integration may not be synced or subscribed (null = allowed). The single guard for every mode. */
+function refusal(it: Pick<Integration, "is_active" | "is_candidate">): string | null {
+  if (it.is_candidate === true) return "تكامل مرشّح — لا مزامنة ولا اشتراك ولا قراءة رمز. ترقيته خطوة منفصلة معتمدة";
+  if (it.is_active !== true) return "التكامل معطّل — لا مزامنة ولا اشتراك";
+  return null;
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -54,6 +70,8 @@ Deno.serve(async (req) => {
   const admin = createClient(url, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
   let body: { mode?: string; integration_id?: string };
   try { body = await req.json(); } catch { return reply({ error: "طلب تالف" }, 400); }
+  // A missing mode = manual, as before (compatibility). An unknown mode is refused instead of falling into manual sync
+  if (body?.mode !== undefined && !MODES.has(String(body.mode))) return reply({ error: "نمط غير معروف" }, 400);
 
   let targets: Integration[] = [];
   let trigger = "يدوي";
@@ -69,8 +87,8 @@ Deno.serve(async (req) => {
     // (لا آخر نجاح: تكاملٌ معطّل لا يُعاد كل ساعة)
     const { data } = await admin.from("mkt_integrations").select("*").eq("is_active", true).neq("sync_frequency", "يدوي");
     const dayAgo = Date.now() - 20 * 3600_000;
-    targets = ((data ?? []) as Integration[]).filter((i) =>
-      i.sync_frequency === "كل ساعة" || !i.last_sync_at || Date.parse(i.last_sync_at) < dayAgo);
+    targets = ((data ?? []) as Integration[]).filter((i) => !refusal(i) &&
+      (i.sync_frequency === "كل ساعة" || !i.last_sync_at || Date.parse(i.last_sync_at) < dayAgo));
   } else {
     // جلسة المستخدم: الصلاحية تقرّرها القاعدة (can_write_marketing) لا هذه الدالّة
     const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -81,6 +99,9 @@ Deno.serve(async (req) => {
     if (ok !== true) return reply({ error: body.mode === "subscribe_page" ? "الاشتراك لمدير التسويق" : "المزامنة لفريق التسويق" }, 403);
     const { data } = await admin.from("mkt_integrations").select("*").eq("id", body.integration_id ?? "").maybeSingle();
     if (!data) return reply({ error: "التكامل غير موجود" }, 404);
+    // 246: before mkt_sync_begin, Vault and Meta, whatever the UI shows
+    const why = refusal(data as Integration);
+    if (why) return reply({ error: why }, 403);
     if (body.mode === "subscribe_page") {
       try { return reply({ message: await subscribePage(admin, data as Integration) }); }
       catch (e) { return reply({ error: e instanceof Error ? e.message : String(e) }, 502); }
@@ -122,6 +143,8 @@ async function syncWithRetry(admin: SupabaseClient, it: Integration, trigger: st
 class PermanentError extends Error {}
 
 async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: number; meta: Record<string, unknown> }> {
+  const why = refusal(it);   // defence in depth: the token is never read for a candidate or a disabled integration
+  if (why) throw new PermanentError(why);
   if (it.provider !== "meta") {
     throw new PermanentError(`موصّل ${it.provider} غير مبني بعد — استورد المقاييس بملف CSV من صفحة الإعلانات`);
   }
@@ -202,10 +225,21 @@ async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: 
   return { rows: res.ok, meta: { currency, rate, fetched: rows.length, failed: res.failed, ad_campaigns: camps.length } };
 }
 
-// اشتراك صفحة فيسبوك بالتطبيق في حقل leadgen — بدونه لا يرسل Meta ليدات النماذج
-// إلى meta-leads ولو ضُبط الويبهوك في التطبيق. يحتاج رمز الصفحة: يُشتقّ من رمز
-// System User له صلاحيات الصفحة، وإلا فالرمز المحفوظ رمز صفحة أصلاً.
+// اشتراك صفحة فيسبوك بالتطبيق في حقل leadgen — بدونه لا يرسل Meta ليدات النماذج.
+// يحتاج رمز الصفحة: يُشتقّ من رمز System User له صلاحيات الصفحة، وإلا فالرمز المحفوظ رمز صفحة أصلاً.
+//
+// ⚠️ POST /{page}/subscribed_apps «يستبدل» قائمة حقول التطبيق على الصفحة، لا يضيف إليها. النسخة
+// السابقة كانت ترسل subscribed_fields=leadgen وحدها ⇒ تُسقط messages وmessaging_postbacks فيتوقّف
+// social-agent (الـAgent) عن استقبال رسائل ماسنجر. الآن:
+//   1) يُقرأ التطبيق صاحب الرمز (GET /app) واشتراكاته الحالية على الصفحة (GET subscribed_apps بكل صفحاته).
+//      فشل أيّ قراءة، ولو لصفحة لاحقة من القائمة ⇒ توقّف بلا POST.
+//   2) leadgen موجود ⇒ لا POST (العملية متكرّرة بلا أثر — idempotent).
+//   3) غير ذلك ⇒ POST بكل الحقول الحالية + leadgen، ثم قراءة ثانية تتحقّق أن كل حقل ما زال موجوداً.
+// POST يمسّ اشتراك التطبيق صاحب الرمز وحده؛ اشتراكات التطبيقات الأخرى على الصفحة لا تُقرأ للكتابة ولا تُلمس.
+// لا يُكتب رمزٌ في أي رسالة أو سجلّ (الرمز في ترويسة Authorization فقط).
 async function subscribePage(admin: SupabaseClient, it: Integration): Promise<string> {
+  const why = refusal(it);   // defence in depth: no Vault and no POST to Meta
+  if (why) throw new Error(why);
   if (it.provider !== "meta") throw new Error("الاشتراك لتكامل Meta");
   if (!it.page_ref || !/^\d+$/.test(it.page_ref)) throw new Error("أضِف للتكامل معرّف صفحة فيسبوك (أرقام) — «عدّل»");
   const { data: token } = await admin.rpc("mkt_integration_secret", { p_integration: it.id });
@@ -219,16 +253,111 @@ async function subscribePage(admin: SupabaseClient, it: Integration): Promise<st
     if (typeof p.name === "string") pageName = p.name;
   } catch { /* رمز صفحة أصلاً — يُجرَّب كما هو */ }
 
+  // (1) قراءة فقط — أي فشل هنا يوقف العملية قبل أي كتابة
+  let appId: string;
+  let current: string[] | null;
+  try {
+    const app = await graph(`${GRAPH}/app?fields=id,name`, pageToken);
+    appId = String(app.id ?? "");
+    if (!appId) throw new Error("لم يُعرف التطبيق صاحب الرمز");
+    current = await appFields(it.page_ref, appId, pageToken);
+  } catch (e) {
+    throw new Error(`تعذّرت قراءة الاشتراكات الحالية — لم يُرسل أي تعديل إلى Meta. ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const kept = current ?? [];
+
+  // (2) موجود ⇒ لا شيء يُرسل
+  if (kept.includes("leadgen")) {
+    return `صفحة «${pageName}» مشتركة بالليدات مسبقاً — لم يُرسل أي تعديل (الحقول: ${kept.join("، ")})`;
+  }
+
+  // (3) الاتحاد: كل ما هو موجود + leadgen
+  const wanted = [...new Set([...kept, "leadgen"])];
   const res = await fetch(`${GRAPH}/${it.page_ref}/subscribed_apps`, {
     method: "POST",
     headers: { Authorization: `Bearer ${pageToken}`, "Content-Type": "application/x-www-form-urlencoded" },
-    body: "subscribed_fields=leadgen",
+    body: new URLSearchParams({ subscribed_fields: wanted.join(",") }).toString(),
   });
   const json = await res.json().catch(() => ({})) as { success?: boolean; error?: { message?: string } };
   if (!res.ok || json.success !== true) {
     throw new Error(`Meta: ${json.error?.message ?? res.status} — الرمز يحتاج pages_manage_metadata و leads_retrieval على الصفحة`);
   }
-  return `اشتُركت صفحة «${pageName}» بالليدات — جرّبها بأداة اختبار ليدات ميتا`;
+
+  // التحقّق: قراءة ثانية — لا حقل ناقص
+  let after: string[];
+  try {
+    after = (await appFields(it.page_ref, appId, pageToken)) ?? [];
+  } catch (e) {
+    throw new Error(`أُرسل الاشتراك لكن تعذّرت قراءة النتيجة للتحقّق — راجِع اشتراكات الصفحة: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const missing = wanted.filter((f) => !after.includes(f));
+  if (missing.length) {
+    throw new Error(`تحقّق فاشل بعد الاشتراك: حقول غير موجودة الآن: ${missing.join("، ")} — الحالية: ${after.join("، ") || "لا شيء"}`);
+  }
+  return `اشتُركت صفحة «${pageName}» بالليدات مع الإبقاء على: ${kept.join("، ") || "لا حقول سابقة"} — جرّبها بأداة اختبار ليدات ميتا`;
+}
+
+const SUBSCRIBED_APPS_MAX_PAGES = 50;
+
+/**
+ * حقول اشتراك تطبيق واحد على الصفحة (null = التطبيق غير مشترك بعد قراءة القائمة كلها). يرمي عند أي فشل.
+ *
+ * GET /{page}/subscribed_apps مُرقَّم: لو قُرئت الصفحة الأولى وحدها ولم يظهر تطبيقنا فيها لظُنّ غير مشترك،
+ * فيُرسَل leadgen وحده ويسقط messages. لذلك تُتبَع paging.next حتى آخر صفحة (آلية الترقيم نفسها في syncOne)،
+ * والقراءة كلّها أو لا شيء — أي خلل ⇒ استثناء ⇒ subscribePage يتوقّف بلا POST، ولا قائمة افتراضية أبداً:
+ *   • فشل قراءة أي صفحة (بما فيها اللاحقة) • ردّ بلا مصفوفة data • تطبيقنا بلا subscribed_fields مصفوفة
+ *   • رابط تالٍ ليس https://graph.facebook.com/…/{page}/subscribed_apps • رابط تالٍ مكرَّر (دوران)
+ *   • أكثر من SUBSCRIBED_APPS_MAX_PAGES صفحة
+ * روابط paging.next من Meta تحمل access_token في الاستعلام: يُحذف، والرمز في ترويسة Authorization وحدها.
+ * المطابقة برقم التطبيق (appId من GET /app بالرمز نفسه = التطبيق الذي يغيّره POST)، لا بالاسم.
+ * إن ظهر تطبيقنا أكثر من مرة تُجمع حقوله بلا تكرار.
+ */
+async function appFields(pageId: string, appId: string, pageToken: string): Promise<string[] | null> {
+  let url: string | null = `${GRAPH}/${pageId}/subscribed_apps`;
+  const seen = new Set<string>();
+  let found: string[] | null = null;
+  for (let page = 1; url; page++) {
+    if (page > SUBSCRIBED_APPS_MAX_PAGES) {
+      throw new Error(`قائمة التطبيقات المشتركة أطول من ${SUBSCRIBED_APPS_MAX_PAGES} صفحة — توقّف`);
+    }
+    if (seen.has(url)) throw new Error("ترقيم Meta أعاد صفحة سبق قراءتها — توقّف");
+    seen.add(url);
+
+    let list: Record<string, unknown>;
+    try {
+      list = await graph(url, pageToken);
+    } catch (e) {
+      throw new Error(`فشلت قراءة الصفحة ${page} من التطبيقات المشتركة: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!Array.isArray(list.data)) throw new Error(`الصفحة ${page} من التطبيقات المشتركة بلا قائمة data`);
+    for (const a of list.data as { id?: unknown; subscribed_fields?: unknown }[]) {
+      if (String(a?.id ?? "") !== appId) continue;
+      if (!Array.isArray(a.subscribed_fields)) {
+        throw new Error("Meta لم يُرجع subscribed_fields لتطبيقنا — لا تُفترض قائمة");
+      }
+      found = [...new Set([...(found ?? []), ...a.subscribed_fields.map(String)])];
+    }
+    url = nextSubscribedAppsUrl(list.paging, pageId, page);
+  }
+  return found;
+}
+
+/** paging.next ⇒ رابط آمن للصفحة التالية بلا access_token، أو null عند آخر صفحة. يرمي إن كان مريباً. */
+function nextSubscribedAppsUrl(paging: unknown, pageId: string, page: number): string | null {
+  const next = (paging as { next?: unknown } | null | undefined)?.next;
+  if (next === undefined || next === null || next === "") return null;
+  let u: URL;
+  try {
+    if (typeof next !== "string") throw new Error();
+    u = new URL(next);
+  } catch {
+    throw new Error(`رابط الصفحة التالية بعد الصفحة ${page} غير صالح — توقّف`);
+  }
+  if (u.protocol !== "https:" || u.hostname !== "graph.facebook.com" || !u.pathname.endsWith(`/${pageId}/subscribed_apps`)) {
+    throw new Error(`رابط الصفحة التالية بعد الصفحة ${page} لا يشير إلى اشتراكات هذه الصفحة في Graph — توقّف`);
+  }
+  u.searchParams.delete("access_token");
+  return u.toString();
 }
 
 async function graph(u: string, token: string): Promise<Record<string, unknown>> {

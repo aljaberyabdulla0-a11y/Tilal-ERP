@@ -9,6 +9,8 @@ import RpcForm from "@/components/marketing/rpc-form";
 import { ToggleField } from "@/components/marketing/actions";
 import SyncNow from "./sync-now";
 import UsdRate from "./usd-rate";
+import CandidateCard, { type CandidateRow } from "./candidate-card";
+import { candidateDefaults, splitIntegrations, type TokenStatus } from "@/lib/meta-candidate";
 
 // ============================================================
 // التكاملات — Meta و Google و TikTok و LinkedIn و YouTube و Analytics
@@ -25,13 +27,24 @@ import UsdRate from "./usd-rate";
 export default async function IntegrationsPage() {
   await requireMktRead();
   const supabase = await createClient();
-  const [manager, { data: integrations }, { data: logs }, { data: accounts }] = await Promise.all([
+  const [manager, { data: integrations }, { data: logs }, { data: accounts }, { error: candidateSchemaErr }, { data: pages }] = await Promise.all([
     isMarketingManager(),
     supabase.from("mkt_integrations").select("*").order("created_at"),
     supabase.from("mkt_sync_logs").select("*").order("started_at", { ascending: false }).limit(40),
     supabase.from("mkt_accounts").select("id, name").eq("kind", "حساب إعلانات"),
+    // 246 applied? (the column exists). Without it the candidate card does not appear, so publishing the UI before the migration breaks nothing
+    supabase.from("mkt_integrations").select("is_candidate").limit(1),
+    supabase.from("social_agent_pages").select("page_id, brand_name, ig_account_id"),
   ]);
-  const secrets = await Promise.all((integrations ?? []).map(async (i) => {
+  // The candidate (246) never goes into the table below: it has no activate, subscribe or sync button. It gets its own card
+  const { regular, candidates } = splitIntegrations(integrations);
+  const candidateReady = !candidateSchemaErr;
+  const tokenStatuses = new Map<string, TokenStatus | null>(await Promise.all(candidates.map(async (c) => {
+    const { data } = await supabase.rpc("mkt_integration_token_status", { p_integration: c.id });
+    return [c.id as string, (data as TokenStatus | null) ?? null] as const;
+  })));
+  const pageNames = new Map((pages ?? []).map((pg) => [pg.page_id as string, pg.brand_name as string]));
+  const secrets = await Promise.all(regular.map(async (i) => {
     const { data } = await supabase.rpc("mkt_has_integration_secret", { p_integration: i.id });
     return [i.id, data === true] as const;
   }));
@@ -60,7 +73,7 @@ export default async function IntegrationsPage() {
       <Card title="التكاملات">
         <SimpleTable empty="لا تكاملات. أضِف Meta بمعرّف حساب الإعلانات ورمز System User طويل الأمد."
           head={["التكامل", "المنصّة", "الحساب", "سعر الدولار", "الحالة", "المفتاح", "آخر مزامنة", "آخر نجاح", "الخطأ", ""]}
-          rows={(integrations ?? []).map((i) => {
+          rows={regular.map((i) => {
             const p = INTEGRATION_PROVIDERS[i.provider];
             return [
               i.name, <span key="p" className="text-xs">{p?.label ?? i.provider}{!p?.ready && <span className="block text-amber-700">بلا موصّل — استورد CSV</span>}</span>,
@@ -85,10 +98,15 @@ export default async function IntegrationsPage() {
           })} />
       </Card>
 
-      {manager && (integrations ?? []).length > 0 && (
+      {candidateReady && (
+        <CandidateCard candidates={candidates as CandidateRow[]} statuses={tokenStatuses} pageNames={pageNames} manager={manager}
+          defaults={candidateDefaults(regular, pages ?? [])} />
+      )}
+
+      {manager && regular.length > 0 && (
         <Card title="تعديل التكامل">
           <div className="flex flex-col gap-2">
-            {(integrations ?? []).map((i) => (
+            {regular.map((i) => (
               <RecordForm key={i.id} table="mkt_integrations" id={i.id} initial={i} fields={fields}
                 openLabel={`عدّل: ${i.name}`} openIcon="edit" title={i.name} />
             ))}

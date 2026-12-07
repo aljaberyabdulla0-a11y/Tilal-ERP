@@ -22,6 +22,8 @@ export type FieldSpec = {
   placeholder?: string;
   ltr?: boolean;
   hint?: string;
+  /** A secret input (token/key): hidden while typing, not autofilled or spell-checked, emptied after sending. RpcForm only */
+  secret?: boolean;
 };
 
 type Values = Record<string, string | boolean>;

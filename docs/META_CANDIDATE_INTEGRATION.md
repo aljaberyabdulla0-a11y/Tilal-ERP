@@ -120,6 +120,33 @@ Tests: `_tests/marketing-sync.guard.test.ts`, 11 tests. Five mutations were each
 4. removing the candidate condition;
 5. letting an unknown mode through.
 
+### marketing-sync: reading subscriptions across all pages (third commit)
+
+`GET /{page}/subscribed_apps` is paginated. Before this fix, `appFields` read the first page only. If our app was not on that page, it was treated as unsubscribed, so a POST of `leadgen` alone would drop `messages`. Now:
+
+- **The project's paging mechanism** (the same one as in `syncOne`): follow `paging.next` until there is no next page. All pages are read **before** the POST, and again for the verification read after it.
+- **Matching is by app id:** `GET /app` with the same token identifies the token's app, which is the only app the POST changes. The name is not used.
+- **All or nothing.** Any of the following throws, so there is no POST:
+  - a page that fails to load (first or later);
+  - `data` that is not an array;
+  - our app without `subscribed_fields`. No default list is assumed;
+  - a next link that is not `https://graph.facebook.com/…/{page}/subscribed_apps`;
+  - a repeated link (a loop);
+  - more than 50 pages.
+- `access_token` is removed from Meta's `paging.next`, so the token stays in the `Authorization` header only.
+- **No duplicates:** fields are merged without repeats, even if our app appears twice. The final list is deduplicated again.
+
+Tests: `_tests/marketing-sync.subscribe.test.ts`, 20 new tests (32 in the file). Mutations caught:
+
+- reading the first page only (19 tests fail);
+- keeping `access_token` in the next link;
+- swallowing a later-page failure;
+- a default `[]` when fields are missing;
+- no host check;
+- no loop check;
+- treating missing `data` as empty;
+- removing both dedup layers.
+
 ### pg_net: what remains after a check
 
 **Production facts (read 2026-12-07):**
@@ -147,6 +174,7 @@ Tests: `_tests/marketing-sync.guard.test.ts`, 11 tests. Five mutations were each
 1. **marketing-sync: the fix is not deployed.** The guard described above is in this branch's code only (tests: 11 + 5 mutations).
    - The version live on production (v7) still does not check `is_active`. It is also the unsafe subscribe version, which drops `messages`.
    - **Condition:** deploy marketing-sync from this branch **before a candidate is created** on production.
+   - The subscription pagination bug (first page only) is fixed in the branch code (see above).
 2. **The token passes once through `net.http_request_queue`**, as the URL parameter `input_token`, until the pg_net worker sends it (seconds). It is then deleted.
    - This is the same mechanism the approved check script uses.
    - The table is not readable by `authenticated`.

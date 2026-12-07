@@ -231,8 +231,8 @@ async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: 
 // ⚠️ POST /{page}/subscribed_apps «يستبدل» قائمة حقول التطبيق على الصفحة، لا يضيف إليها. النسخة
 // السابقة كانت ترسل subscribed_fields=leadgen وحدها ⇒ تُسقط messages وmessaging_postbacks فيتوقّف
 // social-agent (الـAgent) عن استقبال رسائل ماسنجر. الآن:
-//   1) يُقرأ التطبيق صاحب الرمز (GET /app) واشتراكاته الحالية على الصفحة (GET subscribed_apps).
-//      فشل أيّ قراءة ⇒ توقّف بلا POST.
+//   1) يُقرأ التطبيق صاحب الرمز (GET /app) واشتراكاته الحالية على الصفحة (GET subscribed_apps بكل صفحاته).
+//      فشل أيّ قراءة، ولو لصفحة لاحقة من القائمة ⇒ توقّف بلا POST.
 //   2) leadgen موجود ⇒ لا POST (العملية متكرّرة بلا أثر — idempotent).
 //   3) غير ذلك ⇒ POST بكل الحقول الحالية + leadgen، ثم قراءة ثانية تتحقّق أن كل حقل ما زال موجوداً.
 // POST يمسّ اشتراك التطبيق صاحب الرمز وحده؛ اشتراكات التطبيقات الأخرى على الصفحة لا تُقرأ للكتابة ولا تُلمس.
@@ -272,7 +272,7 @@ async function subscribePage(admin: SupabaseClient, it: Integration): Promise<st
   }
 
   // (3) الاتحاد: كل ما هو موجود + leadgen
-  const wanted = [...kept, "leadgen"];
+  const wanted = [...new Set([...kept, "leadgen"])];
   const res = await fetch(`${GRAPH}/${it.page_ref}/subscribed_apps`, {
     method: "POST",
     headers: { Authorization: `Bearer ${pageToken}`, "Content-Type": "application/x-www-form-urlencoded" },
@@ -297,13 +297,67 @@ async function subscribePage(admin: SupabaseClient, it: Integration): Promise<st
   return `اشتُركت صفحة «${pageName}» بالليدات مع الإبقاء على: ${kept.join("، ") || "لا حقول سابقة"} — جرّبها بأداة اختبار ليدات ميتا`;
 }
 
-/** حقول اشتراك تطبيق واحد على الصفحة (null = التطبيق غير مشترك). يرمي عند فشل القراءة. */
+const SUBSCRIBED_APPS_MAX_PAGES = 50;
+
+/**
+ * حقول اشتراك تطبيق واحد على الصفحة (null = التطبيق غير مشترك بعد قراءة القائمة كلها). يرمي عند أي فشل.
+ *
+ * GET /{page}/subscribed_apps مُرقَّم: لو قُرئت الصفحة الأولى وحدها ولم يظهر تطبيقنا فيها لظُنّ غير مشترك،
+ * فيُرسَل leadgen وحده ويسقط messages. لذلك تُتبَع paging.next حتى آخر صفحة (آلية الترقيم نفسها في syncOne)،
+ * والقراءة كلّها أو لا شيء — أي خلل ⇒ استثناء ⇒ subscribePage يتوقّف بلا POST، ولا قائمة افتراضية أبداً:
+ *   • فشل قراءة أي صفحة (بما فيها اللاحقة) • ردّ بلا مصفوفة data • تطبيقنا بلا subscribed_fields مصفوفة
+ *   • رابط تالٍ ليس https://graph.facebook.com/…/{page}/subscribed_apps • رابط تالٍ مكرَّر (دوران)
+ *   • أكثر من SUBSCRIBED_APPS_MAX_PAGES صفحة
+ * روابط paging.next من Meta تحمل access_token في الاستعلام: يُحذف، والرمز في ترويسة Authorization وحدها.
+ * المطابقة برقم التطبيق (appId من GET /app بالرمز نفسه = التطبيق الذي يغيّره POST)، لا بالاسم.
+ * إن ظهر تطبيقنا أكثر من مرة تُجمع حقوله بلا تكرار.
+ */
 async function appFields(pageId: string, appId: string, pageToken: string): Promise<string[] | null> {
-  const list = await graph(`${GRAPH}/${pageId}/subscribed_apps`, pageToken);
-  const apps = (list.data ?? []) as { id?: string | number; subscribed_fields?: unknown }[];
-  const mine = apps.find((a) => String(a.id ?? "") === appId);
-  if (!mine) return null;
-  return Array.isArray(mine.subscribed_fields) ? mine.subscribed_fields.map(String) : [];
+  let url: string | null = `${GRAPH}/${pageId}/subscribed_apps`;
+  const seen = new Set<string>();
+  let found: string[] | null = null;
+  for (let page = 1; url; page++) {
+    if (page > SUBSCRIBED_APPS_MAX_PAGES) {
+      throw new Error(`قائمة التطبيقات المشتركة أطول من ${SUBSCRIBED_APPS_MAX_PAGES} صفحة — توقّف`);
+    }
+    if (seen.has(url)) throw new Error("ترقيم Meta أعاد صفحة سبق قراءتها — توقّف");
+    seen.add(url);
+
+    let list: Record<string, unknown>;
+    try {
+      list = await graph(url, pageToken);
+    } catch (e) {
+      throw new Error(`فشلت قراءة الصفحة ${page} من التطبيقات المشتركة: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!Array.isArray(list.data)) throw new Error(`الصفحة ${page} من التطبيقات المشتركة بلا قائمة data`);
+    for (const a of list.data as { id?: unknown; subscribed_fields?: unknown }[]) {
+      if (String(a?.id ?? "") !== appId) continue;
+      if (!Array.isArray(a.subscribed_fields)) {
+        throw new Error("Meta لم يُرجع subscribed_fields لتطبيقنا — لا تُفترض قائمة");
+      }
+      found = [...new Set([...(found ?? []), ...a.subscribed_fields.map(String)])];
+    }
+    url = nextSubscribedAppsUrl(list.paging, pageId, page);
+  }
+  return found;
+}
+
+/** paging.next ⇒ رابط آمن للصفحة التالية بلا access_token، أو null عند آخر صفحة. يرمي إن كان مريباً. */
+function nextSubscribedAppsUrl(paging: unknown, pageId: string, page: number): string | null {
+  const next = (paging as { next?: unknown } | null | undefined)?.next;
+  if (next === undefined || next === null || next === "") return null;
+  let u: URL;
+  try {
+    if (typeof next !== "string") throw new Error();
+    u = new URL(next);
+  } catch {
+    throw new Error(`رابط الصفحة التالية بعد الصفحة ${page} غير صالح — توقّف`);
+  }
+  if (u.protocol !== "https:" || u.hostname !== "graph.facebook.com" || !u.pathname.endsWith(`/${pageId}/subscribed_apps`)) {
+    throw new Error(`رابط الصفحة التالية بعد الصفحة ${page} لا يشير إلى اشتراكات هذه الصفحة في Graph — توقّف`);
+  }
+  u.searchParams.delete("access_token");
+  return u.toString();
 }
 
 async function graph(u: string, token: string): Promise<Record<string, unknown>> {

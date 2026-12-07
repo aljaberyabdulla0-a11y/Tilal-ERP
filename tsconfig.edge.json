@@ -1,0 +1,28 @@
+{
+  // Type-check of the Supabase edge functions under Node's tsc (no Deno installed here):
+  //   npx tsc -p tsconfig.edge.json
+  // "npm:@supabase/supabase-js@2" resolves to the same package in node_modules, so the queries are
+  // checked against the real supabase-js types. The main tsconfig.json excludes supabase/functions.
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": [],
+    "baseUrl": ".",
+    "paths": { "npm:@supabase/supabase-js@2": ["node_modules/@supabase/supabase-js"] }
+  },
+  "include": [
+    "supabase/functions/_types/deno-shim.d.ts",
+    "supabase/functions/_shared/**/*.ts",
+    "supabase/functions/social-agent/index.ts",
+    "supabase/functions/meta-leads/index.ts",
+    "supabase/functions/marketing-sync/index.ts",
+    "supabase/functions/broker-accounts/index.ts"
+  ]
+}

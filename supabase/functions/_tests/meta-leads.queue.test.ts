@@ -119,6 +119,23 @@ describe("جدول إعادة المحاولة", () => {
     expect(conversions()).toBe(1);
   });
 
+  it("ليد توقّف (استنفد محاولاته لأن الرمز بلا leads_retrieval) ⇒ أول كنس ناجح بعد إصلاح الرمز يحوّله دون تدخّل", async () => {
+    meta.leadForbidden = true;
+    meta.formsForbidden = true;
+    meta.leads.set("Q6", lead("Q6", "07701234567"));
+    await handler(signed(leadgenEvent("Q6")));
+    Object.assign(row(), { attempts: 6, next_retry_at: null });             // متوقّف
+    meta.forms = ["F1"];
+    await cron();                                                            // الرمز ما زال ناقصاً: لا شيء
+    expect(row().status).toBe("خطأ");
+    meta.leadForbidden = false;                                              // المالك حفظ رمزاً بالصلاحيات
+    meta.formsForbidden = false;
+    db.rows("mkt_event_errors").forEach((e) => { e.at = new Date(Date.now() - 56 * 60_000).toISOString(); });   // مرّت ساعة
+    await cron();
+    expect(row()).toMatchObject({ status: "مُحوَّل", phone: "07701234567" });
+    expect(conversions()).toBe(1);
+  });
+
   it("«إعادة المعالجة» من الواجهة (attempts = 0, next_retry_at = now) تعيد تشغيل صفّ متوقّف", async () => {
     meta.leadForbidden = true;
     await handler(signed(leadgenEvent("Q5")));

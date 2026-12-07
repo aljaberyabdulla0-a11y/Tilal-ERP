@@ -169,7 +169,9 @@ describe("إعادة المحاولة (المجدول كل ١٥ دقيقة)", ()
 describe("الكنس الساعي (ما لم يصل بالويبهوك)", () => {
   it("حالة الإنتاج اليوم — رمز بلا pages_manage_ads ⇒ الخطأ يُسجَّل، lead_sweep_at لا يتقدّم، ولا يُعاد قبل ساعة", async () => {
     meta.formsForbidden = true;
-    const r1 = await cron();
+    const res1 = await handler(cronRequest());
+    expect(res1.status).toBe(500);                               // الفشل ظاهر في net._http_response، لا 200 يخفيه
+    const r1 = (await res1.json()) as { errors: string[] };
     expect(r1.errors.join()).toContain("Requires pages_manage_ads");
     expect(sweepErrors()).toEqual([expect.objectContaining({
       source: "meta-leads", message: expect.stringContaining("كنس النماذج: Meta 403"),
@@ -198,6 +200,33 @@ describe("الكنس الساعي (ما لم يصل بالويبهوك)", () => 
     const first = decodeURIComponent(meta.calls.find((u) => u.includes("/F1/leads"))!);
     const since = Number(first.match(/"value":(\d+)/)![1]);
     expect(Math.abs(since - Math.floor((t0 - 3 * 86400_000) / 1000))).toBeLessThan(5);
+  });
+
+  it("كنس ناجح ⇒ المجدول يأخذ 200", async () => {
+    meta.leads.set("L12", lead("L12", "07701234599"));
+    const res = await handler(cronRequest());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ swept: 1, errors: [] });
+  });
+
+  it("Graph لا يردّ على قائمة النماذج ⇒ مهلة: خطأ كنس مسجَّل، 500، lead_sweep_at لا يتقدّم", async () => {
+    meta.formsHang = true;
+    const res = await handler(cronRequest());
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { errors: string[] }).errors.join()).toContain("تعذّر الاتصال");
+    expect(sweepErrors()).toEqual([expect.objectContaining({
+      message: expect.stringContaining("كنس النماذج: Meta: تعذّر الاتصال"),
+      context: { stage: "sweep", integration: INTEG, page_id: PAGE },
+    })]);
+    expect(db.rows("mkt_integrations")[0].lead_sweep_at).toBeNull();
+  });
+
+  it("كل نداءات Graph في الكنس تحمل مهلة (AbortSignal)", async () => {
+    meta.leads.set("L13", lead("L13", "07701234598"));
+    await cron();
+    const sweepIdx = meta.calls.map((u, i) => [u, i] as const).filter(([u]) => u.includes("/leadgen_forms") || u.includes("/leads?"));
+    expect(sweepIdx.length).toBeGreaterThanOrEqual(2);
+    expect(sweepIdx.every(([, i]) => meta.signals[i])).toBe(true);
   });
 
   it("ليد علق «خطأ» من الويبهوك ثم التقطه الكنس ⇒ تحويل واحد؛ ثم إعادة Meta للحدث لا تحوّل ثانية", async () => {

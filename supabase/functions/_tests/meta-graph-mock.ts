@@ -36,12 +36,25 @@ export class MetaState {
   forms: string[] = ["F1"];
   formsForbidden = false;
   leadForbidden = false;
+  /** Graph does not answer the forms call: the request fails only through its AbortSignal (as AbortSignal.timeout would) */
+  formsHang = false;
   calls: string[] = [];
+  /** Was each call made with an AbortSignal? (index-aligned with calls) */
+  signals: boolean[] = [];
 
-  fetch = async (input: string | URL): Promise<Response> => {
+  fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     this.calls.push(url);
+    this.signals.push(!!init?.signal);
     const path = url.slice(GRAPH.length + 1).split("?")[0];
+    if (path === `${PAGE}/leadgen_forms` && this.formsHang) {
+      // Without a signal this never settles — the test would time out, which is the bug being guarded
+      return new Promise<Response>((_, reject) => {
+        if (!init?.signal) return;
+        // Simulate the timeout firing at once instead of waiting GRAPH_TIMEOUT_MS
+        reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      });
+    }
     if (path === `${PAGE}/leadgen_forms`) {
       return this.formsForbidden
         ? new Response(JSON.stringify(FORBIDDEN_FORMS), { status: 403 })

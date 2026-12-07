@@ -118,7 +118,10 @@ Deno.serve(async (req) => {
       result.errors.push(msg(e));
       await logError(admin, `كنس النماذج: ${msg(e)}`, { stage: "sweep" });
     }
-    return json(result);
+    // 500 when any step failed, so net._http_response (sql/ops/meta_leads_monitor.sql groups by status_code)
+    // shows the failure instead of a 200 that hides it. The body is the same; pg_net does not retry, and the
+    // errors are already in mkt_event_errors. Only the scheduler gets this — Meta's path still answers 200.
+    return json(result, result.errors.length ? 500 : 200);
   }
 
   // ===== Meta =====
@@ -386,11 +389,19 @@ async function sweepIntegration(admin: SupabaseClient, integ: Integration, page:
   return written;
 }
 
+// Every page has the same GRAPH_TIMEOUT_MS as fetchLead: one stuck Graph call must not hold the whole
+// cron run until the function is killed (then nothing would be logged and lead_sweep_at would not move).
+// A timeout throws like any other Graph failure ⇒ a «sweep» row in mkt_event_errors and a retry an hour later.
 async function graphAll<T>(first: string, token: string, maxPages = 20): Promise<T[]> {
   const out: T[] = [];
   let next: string | undefined = first;
   for (let i = 0; next && i < maxPages; i++) {
-    const res = await fetch(next, { headers: { Authorization: `Bearer ${token}` } });
+    let res: Response;
+    try {
+      res = await fetch(next, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(GRAPH_TIMEOUT_MS) });
+    } catch (e) {
+      throw new Error(`Meta: تعذّر الاتصال (${msg(e)})`);
+    }
     const body = await res.json().catch(() => ({})) as { data?: T[]; paging?: { next?: string }; error?: { message?: string } };
     if (!res.ok) throw new Error(`Meta ${res.status}: ${body.error?.message ?? "تعذّرت القراءة"} — الرمز يحتاج leads_retrieval و pages_manage_ads`);
     out.push(...(body.data ?? []));
@@ -426,7 +437,7 @@ async function validSignature(body: string, header: string | null, secret: strin
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "Content-Type": "application/json" } });
+const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "Content-Type": "application/json" } });
 
 async function logError(admin: SupabaseClient, message: string, context: Record<string, unknown>) {
   await admin.from("mkt_event_errors").insert({ source: "meta-leads", message: message.slice(0, 1000), context });

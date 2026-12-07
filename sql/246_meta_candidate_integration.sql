@@ -38,7 +38,8 @@
 -- Applying: one transaction. Re-applying is safe (if not exists / create or replace / drop … if exists).
 -- Tests: sql/246b_meta_candidate_integration_tests.sql   Rollback: sql/246r_meta_candidate_integration_rollback.sql
 -- Isolated environment: npm run test:sql246  (PGlite with a structural copy of production, sql/isolated/)
--- ⚠️ NOT APPLIED. It is applied to production only with the owner's explicit approval.
+-- ✅ APPLIED to production (before 2026-12-07; every object verified present on 2026-12-07) and recorded in
+--    supabase_migrations.schema_migrations as version 20261207163000 '246_meta_candidate_integration'.
 -- ============================================================
 
 -- ------------------------------------------------------------ 0) Pre-check

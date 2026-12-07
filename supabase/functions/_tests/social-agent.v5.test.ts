@@ -41,6 +41,7 @@ let db: FakeDb;
 let calls: FetchCall[];
 let claudeQueue: ClaudeReply[];
 let graphSendStatus: number;
+let HISTORY_START_NOTE: string;
 
 // ------------------------------------------------------------ helpers
 const g = globalThis as unknown as { Deno: unknown; __fakeSupabase?: FakeDb };
@@ -129,7 +130,7 @@ function freshDb(): FakeDb {
 // ------------------------------------------------------------ setup
 beforeAll(async () => {
   g.Deno = { env: { get: (k: string) => ENV[k] }, serve: (h: Handler) => { handler = h; } };
-  await import("../social-agent/index.ts");
+  ({ HISTORY_START_NOTE } = await import("../social-agent/index.ts"));
   expect(typeof handler).toBe("function");
 });
 
@@ -326,20 +327,26 @@ describe("v5 — مسار الردّ", () => {
     expect(claudeCalls()).toHaveLength(0);
   });
 
-  it("التاريخ: دمج المتتالي، إسقاط مساعد في البداية، و max_history", async () => {
+  // Intentional change (branch fix/meta-leadgen-routing): v5 dropped any page reply at the start of the window.
+  // It now stays, after a system note (no message is deleted). Merging consecutive messages and max_history are unchanged.
+  // Details: social-agent.history.test.ts
+  it("التاريخ: دمج المتتالي، صادر في البداية يبقى بعد ملاحظة النظام، و max_history", async () => {
     const t = seedThread({ user_name: "س" });
     for (const [direction, body] of [["out", "أهلاً"], ["in", "أ"], ["in", "ب"], ["out", "ج"]] as const) {
       db.insertRow("social_agent_messages", { thread_id: t.id, direction, body });
     }
     await call(signed(event("page", PAGE_ID, [textMsg("mid.d", "د")])));
     expect(claudeCalls()[0].body!.messages).toEqual([
+      { role: "user", content: HISTORY_START_NOTE }, { role: "assistant", content: "أهلاً" },
       { role: "user", content: "أ\nب" }, { role: "assistant", content: "ج" }, { role: "user", content: "د" },
     ]);
 
     rows("social_agent_settings").find((r) => r.key === "max_history")!.value = 2;
     await call(signed(event("page", PAGE_ID, [textMsg("mid.e", "هـ")])));
-    // آخر رسالتين: الصادر السابق ثم «هـ» ⇒ يُسقط الصادر في البداية
-    expect(claudeCalls()[1].body!.messages).toEqual([{ role: "user", content: "هـ" }]);
+    // The last two messages: the previous outbound, then «هـ»
+    expect(claudeCalls()[1].body!.messages).toEqual([
+      { role: "user", content: HISTORY_START_NOTE }, { role: "assistant", content: "تمام" }, { role: "user", content: "هـ" },
+    ]);
   });
 
   it("مرفق بلا نصّ ⇒ وصف عربي يُحفظ ويُرسل لـClaude؛ postback ⇒ عنوانه", async () => {

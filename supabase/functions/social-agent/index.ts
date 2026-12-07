@@ -265,7 +265,7 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
   const history = await loadHistory(admin, thread.id, Number(settings.max_history ?? 20));
   const model = String(settings.model ?? "claude-sonnet-5-5");
 
-  const messages: Msg[] = history;
+  const messages: Msg[] = history.messages;
   const toolLog: unknown[] = [];
   let tokensIn = 0, tokensOut = 0;
   let reply = "";
@@ -299,7 +299,13 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
     messages.push({ role: "user", content: results });
   }
 
-  if (!reply) return;
+  // NO_REPLY, empty, or the same text the page sent last (re-read now: a reply may have been saved while
+  // Claude was working) ⇒ nothing is sent and nothing is stored. Tool effects (save_lead…) are kept.
+  const { data: latestOut } = await admin.from("social_agent_messages").select("body")
+    .eq("thread_id", thread.id).eq("direction", "out").order("created_at", { ascending: false }).limit(1).maybeSingle();
+  const text = finalReply(reply, (latestOut as { body: string } | null)?.body ?? history.lastOut);
+  if (!text) return;
+  reply = text;
   await sendText(admin, page, thread, reply);
   await admin.from("social_agent_messages").insert({
     thread_id: thread.id, direction: "out", body: reply, model,
@@ -513,20 +519,56 @@ async function loadProjects(admin: SupabaseClient, page: Page): Promise<ProjectR
   return (data ?? []) as ProjectRef[];
 }
 
-async function loadHistory(admin: SupabaseClient, threadId: string, max: number): Promise<Msg[]> {
-  const { data } = await admin.from("social_agent_messages").select("direction, body")
-    .eq("thread_id", threadId).order("created_at", { ascending: false }).limit(max);
-  const rows = ((data ?? []) as { direction: "in" | "out"; body: string }[]).reverse();
-  // Claude wants alternation starting with user: merge consecutive messages and drop a leading assistant
+// ------------------------------------------------------------ conversation history
+// Every message of the window, in its real order (created_at) — nothing moved, nothing dropped.
+// The model refuses a conversation that ends with an assistant turn ("does not support assistant
+// message prefill"). That happens when page replies are saved after the customer's last message: the
+// Agent's answer to an earlier message landing after a newer one (seen on production 2026-12-06), or an
+// employee's reply. Those replies stay where they are, and a final user-role NOTE — marked as coming
+// from the system, not the customer — asks the model to answer what is still open or write NO_REPLY.
+// Window starting with page replies (older messages cut off) ⇒ a leading note instead of dropping them.
+// Employee replies (model = 'human') are labelled so the model never takes them for its own words.
+export const NO_REPLY = "NO_REPLY";
+export const STAFF_LABEL = "[ردّ موظف من الصفحة] ";
+export const HISTORY_START_NOTE = "[ملاحظة من النظام — ليست رسالة من الزبون] هذا جزء من المحادثة؛ الرسائل الأقدم غير معروضة.";
+export const PENDING_NOTE =
+  "[ملاحظة من النظام — ليست رسالة من الزبون] الرسائل أعلاه بترتيبها الزمني الحقيقي. آخرها ردود من الصفحة " +
+  "(منك أو من موظف) جاءت بعد آخر رسالة للزبون. إذا بقي في رسائل الزبون سؤال أو طلب لم يُجَب عنه، فاكتب الآن ردّك عليه " +
+  `فقط دون تكرار ما قيل. وإذا لم يبقَ شيء يحتاج رداً، فاكتب ${NO_REPLY} وحدها.`;
+
+type HistoryRow = { direction: "in" | "out"; body: string; model: string | null };
+
+export function buildHistory(rows: HistoryRow[]): Msg[] {
   const msgs: Msg[] = [];
-  for (const r of rows) {
-    const role = r.direction === "in" ? "user" : "assistant";
+  const push = (role: Msg["role"], text: string) => {
     const last = msgs[msgs.length - 1];
-    if (last && last.role === role) last.content = `${last.content}\n${r.body}`;
-    else msgs.push({ role, content: r.body });
+    // Consecutive messages of one side are joined (order kept) — the API wants user/assistant turns
+    if (last && last.role === role) last.content = `${last.content}\n${text}`;
+    else msgs.push({ role, content: text });
+  };
+  if (rows.length && rows[0].direction === "out") push("user", HISTORY_START_NOTE);
+  for (const r of rows) {
+    if (r.direction === "in") push("user", r.body);
+    else push("assistant", r.model === "human" ? `${STAFF_LABEL}${r.body}` : r.body);
   }
-  while (msgs.length && msgs[0].role !== "user") msgs.shift();
+  if (msgs.length && msgs[msgs.length - 1].role === "assistant") push("user", PENDING_NOTE);
   return msgs;
+}
+
+async function loadHistory(admin: SupabaseClient, threadId: string, max: number): Promise<{ messages: Msg[]; lastOut: string | null }> {
+  const { data } = await admin.from("social_agent_messages").select("direction, body, model")
+    .eq("thread_id", threadId).order("created_at", { ascending: false }).limit(max);
+  const rows = ((data ?? []) as HistoryRow[]).reverse();
+  const lastOut = [...rows].reverse().find((r) => r.direction === "out")?.body ?? null;
+  return { messages: buildHistory(rows), lastOut };
+}
+
+/** What may be sent to the customer: null for NO_REPLY, an empty reply, or a repeat of the page's last message. */
+export function finalReply(reply: string, lastOut: string | null): string | null {
+  const text = reply.startsWith(STAFF_LABEL) ? reply.slice(STAFF_LABEL.length).trim() : reply.trim();
+  if (!text || text.includes(NO_REPLY)) return null;
+  if (lastOut && text === lastOut.trim()) return null;
+  return text;
 }
 
 async function recentTranscript(admin: SupabaseClient, threadId: string): Promise<string> {

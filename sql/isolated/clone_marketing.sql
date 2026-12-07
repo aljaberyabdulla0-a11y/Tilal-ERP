@@ -109,6 +109,12 @@ returns bigint language sql as $$
   values ('GET', url, headers, params, timeout_milliseconds) returning id
 $$;
 revoke all on schema net from public;
+-- As on production (read 2026-12-07): anon and authenticated have USAGE on net and SELECT/DELETE on both tables.
+-- Whether they can reach them depends on whether the net schema is exposed through PostgREST (not by default).
+-- 246 therefore does not rely on these privileges. It shortens how long the request (with the token) and its
+-- reply stay: mkt_token_check_cleanup at every ending (246b T12).
+grant usage on schema net to anon, authenticated;
+grant select, delete on net.http_request_queue, net._http_response to anon, authenticated;
 
 -- ------------------------------------------------------------ mkt_integration_secrets (as on production)
 create table public.mkt_integration_secrets (

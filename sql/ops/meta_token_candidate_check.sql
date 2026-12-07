@@ -52,6 +52,14 @@ select (select id from c) as candidate_integration,
 --        content::jsonb -> 'error' ->> 'message' as error
 --   from net._http_response where id = <r_leads>;
 
+-- (د) التنظيف بعد القراءة — إلزامي: الطلبات (أ) تحمل الرمز في معاملاتها/ترويستها حتى يرسلها عامل pg_net (ثوانٍ)،
+--     والردود تبقى في net._http_response حتى pg_net.ttl (٦ ساعات). لا تتركها:
+-- delete from net.http_request_queue where id in (<r_debug>, <r_forms>, <r_subs>);   -- غالباً أُرسلت وحُذفت تلقائياً
+-- delete from net._http_response    where id in (<r_debug>, <r_forms>, <r_subs>);
+--
+-- ⚠️ بعد تطبيق 246: الأفضل زرّ «فحص الرمز» في بطاقة المرشّح (mkt_check_integration_token): طلب واحد بدل ثلاثة،
+--    والتنظيف تلقائي، والنتيجة منقّاة بلا user_id. هذا السكربت للحالات التي تحتاج leadgen_forms/subscribed_apps أيضاً.
+
 -- معايير القبول قبل الاستبدال:
 --   debug_token: is_valid = true، type = PAGE، app_id = 2403190073841388، profile_id = الصفحة نفسها،
 --     scopes ⊇ {pages_messaging, instagram_basic, instagram_manage_messages, pages_manage_metadata, pages_show_list}

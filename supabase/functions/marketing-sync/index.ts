@@ -12,6 +12,12 @@
 //   { mode: "subscribe_page", integration_id } — اشتراك صفحة التكامل بليدات
 //                                          النماذج (leadgen)، لمدير التسويق
 //
+// 246: the integration must be active and not a candidate, in every mode (refusal()). This is checked HERE,
+// on the row read with service_role, before mkt_sync_begin, Vault (mkt_integration_secret) or any request to Meta.
+// Hiding the buttons in the UI is not the protection. A direct API request with a candidate's or a disabled
+// integration's id gets 403 with nothing read or sent. Before 246 is applied (no is_candidate column) the
+// field is undefined and only is_active applies, as before.
+//
 // الموصّل الجاهز: Meta (رؤى الإعلانات اليومية لآخر ٧ أيام على مستوى
 // الإعلان). يُنشئ الحملات الإعلانية ومجموعاتها وإعلاناتها في
 // mkt_ad_objects، ويربط الحملة الإعلانية بحملة تلال حين يكون رمز حملة
@@ -44,7 +50,17 @@ type Integration = {
   id: string; provider: string; name: string; account_ref: string | null; account_id: string | null; page_ref: string | null;
   sync_frequency: string; mapping: { usd_rate?: number; campaigns?: Record<string, string> } | null; is_active: boolean;
   last_sync_at: string | null;
+  is_candidate?: boolean | null;   // 246
 };
+
+const MODES = new Set(["manual", "scheduled", "subscribe_page"]);
+
+/** Why this integration may not be synced or subscribed (null = allowed). The single guard for every mode. */
+function refusal(it: Pick<Integration, "is_active" | "is_candidate">): string | null {
+  if (it.is_candidate === true) return "تكامل مرشّح — لا مزامنة ولا اشتراك ولا قراءة رمز. ترقيته خطوة منفصلة معتمدة";
+  if (it.is_active !== true) return "التكامل معطّل — لا مزامنة ولا اشتراك";
+  return null;
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -54,6 +70,8 @@ Deno.serve(async (req) => {
   const admin = createClient(url, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
   let body: { mode?: string; integration_id?: string };
   try { body = await req.json(); } catch { return reply({ error: "طلب تالف" }, 400); }
+  // A missing mode = manual, as before (compatibility). An unknown mode is refused instead of falling into manual sync
+  if (body?.mode !== undefined && !MODES.has(String(body.mode))) return reply({ error: "نمط غير معروف" }, 400);
 
   let targets: Integration[] = [];
   let trigger = "يدوي";
@@ -69,8 +87,8 @@ Deno.serve(async (req) => {
     // (لا آخر نجاح: تكاملٌ معطّل لا يُعاد كل ساعة)
     const { data } = await admin.from("mkt_integrations").select("*").eq("is_active", true).neq("sync_frequency", "يدوي");
     const dayAgo = Date.now() - 20 * 3600_000;
-    targets = ((data ?? []) as Integration[]).filter((i) =>
-      i.sync_frequency === "كل ساعة" || !i.last_sync_at || Date.parse(i.last_sync_at) < dayAgo);
+    targets = ((data ?? []) as Integration[]).filter((i) => !refusal(i) &&
+      (i.sync_frequency === "كل ساعة" || !i.last_sync_at || Date.parse(i.last_sync_at) < dayAgo));
   } else {
     // جلسة المستخدم: الصلاحية تقرّرها القاعدة (can_write_marketing) لا هذه الدالّة
     const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -81,6 +99,9 @@ Deno.serve(async (req) => {
     if (ok !== true) return reply({ error: body.mode === "subscribe_page" ? "الاشتراك لمدير التسويق" : "المزامنة لفريق التسويق" }, 403);
     const { data } = await admin.from("mkt_integrations").select("*").eq("id", body.integration_id ?? "").maybeSingle();
     if (!data) return reply({ error: "التكامل غير موجود" }, 404);
+    // 246: before mkt_sync_begin, Vault and Meta, whatever the UI shows
+    const why = refusal(data as Integration);
+    if (why) return reply({ error: why }, 403);
     if (body.mode === "subscribe_page") {
       try { return reply({ message: await subscribePage(admin, data as Integration) }); }
       catch (e) { return reply({ error: e instanceof Error ? e.message : String(e) }, 502); }
@@ -122,6 +143,8 @@ async function syncWithRetry(admin: SupabaseClient, it: Integration, trigger: st
 class PermanentError extends Error {}
 
 async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: number; meta: Record<string, unknown> }> {
+  const why = refusal(it);   // defence in depth: the token is never read for a candidate or a disabled integration
+  if (why) throw new PermanentError(why);
   if (it.provider !== "meta") {
     throw new PermanentError(`موصّل ${it.provider} غير مبني بعد — استورد المقاييس بملف CSV من صفحة الإعلانات`);
   }
@@ -215,6 +238,8 @@ async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: 
 // POST يمسّ اشتراك التطبيق صاحب الرمز وحده؛ اشتراكات التطبيقات الأخرى على الصفحة لا تُقرأ للكتابة ولا تُلمس.
 // لا يُكتب رمزٌ في أي رسالة أو سجلّ (الرمز في ترويسة Authorization فقط).
 async function subscribePage(admin: SupabaseClient, it: Integration): Promise<string> {
+  const why = refusal(it);   // defence in depth: no Vault and no POST to Meta
+  if (why) throw new Error(why);
   if (it.provider !== "meta") throw new Error("الاشتراك لتكامل Meta");
   if (!it.page_ref || !/^\d+$/.test(it.page_ref)) throw new Error("أضِف للتكامل معرّف صفحة فيسبوك (أرقام) — «عدّل»");
   const { data: token } = await admin.rpc("mkt_integration_secret", { p_integration: it.id });

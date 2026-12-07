@@ -95,12 +95,58 @@ Mutations caught:
 - a result that ignores a token replacement (T8.2);
 - meta-leads without `is_active` (all 4 tests in `meta-leads.candidate` fail).
 
+## Security hardening (second commit)
+
+### marketing-sync: the guard is inside the edge function
+
+`refusal(it)` refuses an integration when `is_candidate = true` or `is_active <> true`, in every mode:
+
+- **manual:** 403 before `mkt_sync_begin`, before Vault and before any request to Meta.
+- **subscribe_page:** 403 before Vault and before any GET or POST to Meta.
+- **scheduled:** such integrations are left out of the targets.
+
+How it is enforced:
+
+- **The row comes from the database, not the request.** The integration is read with service_role, so anything sent in the request body is ignored.
+- **A second guard inside `syncOne` and `subscribePage`** (defence in depth).
+- **An unknown `mode` gets 400** instead of falling through to manual sync. A missing `mode` still means manual, as before.
+- **Before 246 is applied** the `is_candidate` field is `undefined`, so only `is_active` applies and the current integration works as before.
+
+Tests: `_tests/marketing-sync.guard.test.ts`, 11 tests. Five mutations were each caught:
+
+1. removing the outer guard;
+2. removing both the outer and the inner guard;
+3. removing the guard from the scheduled filter;
+4. removing the candidate condition;
+5. letting an unknown mode through.
+
+### pg_net: what remains after a check
+
+**Production facts (read 2026-12-07):**
+
+- pg_net 0.20.4, `pg_net.ttl = 6 hours`.
+- **anon and authenticated have USAGE on `net` and SELECT/DELETE on `net.http_request_queue` and `net._http_response`.** Whether they can actually reach them depends on whether `net` is an exposed schema in PostgREST (Dashboard → API → Exposed schemas; not exposed by default). **This could not be verified from inside the database.**
+- Logging: `log_statement = ddl`, `log_min_duration_statement = -1`, `pg_stat_statements.track = top`, `pgaudit.log = none`.
+- The text of the top-level statement (`select mkt_check_integration_token($1)`) does not contain the token.
+
+**What 246 adds:** an internal function, `mkt_token_check_cleanup`, that users cannot execute. At every ending of a check (reply arrived, no reply, token replaced, new check) it deletes the request from the queue and the raw reply. This is covered by 246b T12, and a mutation removing it is caught.
+
+**What remains:**
+
+- The token sits in `net.http_request_queue.url` (as `input_token`) from the moment of the check until the pg_net worker sends it, usually less than a second. With `debug_token` this cannot be avoided, because `input_token` must be in the URL.
+- Outside the database, the request goes over HTTPS straight to graph.facebook.com, with no proxy in between. Meta is the issuer of the token.
+- Whether the pg_net worker writes the URL to the PostgreSQL log on a network error is **not verified** (`log_min_messages = warning`).
+
+### The rollback
+
+- 246r **refuses to run while a candidate exists.** Without the constraint, the candidate would become an ordinary disabled row that could be activated with a different account_ref.
+- The check uses dynamic SQL, so running the rollback a second time is safe.
+
 ## Residual risks
 
-1. **marketing-sync manual / subscribe_page does not check `is_active`.**
-   - Risk: a marketing manager calling it directly through the API with the candidate's id could sync it, or subscribe the page with the candidate token (a POST to Meta).
-   - Current mitigation: the UI does not show these buttons for the candidate.
-   - Fix: refuse `is_candidate` inside marketing-sync. This is a separate change to an edge function and needs its own approval.
+1. **marketing-sync: the fix is not deployed.** The guard described above is in this branch's code only (tests: 11 + 5 mutations).
+   - The version live on production (v7) still does not check `is_active`. It is also the unsafe subscribe version, which drops `messages`.
+   - **Condition:** deploy marketing-sync from this branch **before a candidate is created** on production.
 2. **The token passes once through `net.http_request_queue`**, as the URL parameter `input_token`, until the pg_net worker sends it (seconds). It is then deleted.
    - This is the same mechanism the approved check script uses.
    - The table is not readable by `authenticated`.

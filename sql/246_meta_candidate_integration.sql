@@ -27,6 +27,8 @@
 --          Saving a token sends nothing.
 --        mkt_integration_token_status(integration)         ← marketing team. Collects the reply when it
 --          arrives, and returns the state, the permission names and the page. Never the token.
+--        mkt_token_check_cleanup(request) (internal): deletes the request from net.http_request_queue and its reply
+--          from net._http_response at every ending, so no token request stays after the check.
 --
 -- What it does not do:
 --   • It does not touch the current integration's row, its secret, or social_agent_pages.integration_id.
@@ -125,6 +127,23 @@ begin
   return v_id;
 end $fn$;
 
+-- ------------------------------------------------------------ 4b) Clean up a check request in pg_net
+-- The request carries the token in its parameters (debug_token requires input_token in the URL). pg_net's worker
+-- deletes the row from net.http_request_queue as soon as it sends it (seconds). The reply (net._http_response:
+-- debug_token data, without the token) stays up to pg_net.ttl (6 hours on production). Cleanup on every ending
+-- (result collected, no reply, token replaced, new check):
+--   • net.http_request_queue: deleted. A request not yet sent never leaves, and its token does not stay in the queue.
+--   • net._http_response: deleted after its cleaned result is copied into check_result.
+-- Internal: no user can execute it (revoke from public/anon/authenticated).
+create or replace function public.mkt_token_check_cleanup(p_req bigint)
+returns void language plpgsql security definer set search_path = public as $fn$
+begin
+  if p_req is null then return; end if;
+  delete from net.http_request_queue where id = p_req;
+  delete from net._http_response where id = p_req;
+end $fn$;
+revoke all on function public.mkt_token_check_cleanup(bigint) from public, anon, authenticated;
+
 -- ------------------------------------------------------------ 5) Check the token: one GET to debug_token, on request only
 create or replace function public.mkt_check_integration_token(p_integration uuid)
 returns jsonb language plpgsql security definer set search_path = public as $fn$
@@ -146,6 +165,7 @@ begin
   if s.check_request_id is not null and s.check_requested_at > now() - interval '1 minute' then
     raise exception 'فحصٌ جارٍ — انتظر النتيجة';
   end if;
+  perform public.mkt_token_check_cleanup(s.check_request_id);   -- an older request with no result: it does not stay or go out
 
   -- The token stays inside the database: read from Vault and passed straight to pg_net. It is never in any return value.
   select net.http_get(
@@ -192,7 +212,8 @@ begin
   -- (a) Collect a pending request
   if s.check_request_id is not null then
     if s.check_for_set_at is distinct from s.set_at then
-      -- The token was replaced after the request: its result is not for this token
+      -- The token was replaced after the request: its result is not for this token (and the old token's request is deleted)
+      perform public.mkt_token_check_cleanup(s.check_request_id);
       update public.mkt_integration_secrets set check_request_id = null
        where integration_id = p_integration and check_request_id = s.check_request_id;
       s.check_request_id := null;
@@ -218,12 +239,14 @@ begin
         update public.mkt_integration_secrets
            set check_result = res, checked_at = now(), checked_set_at = s.check_for_set_at, check_request_id = null
          where integration_id = p_integration and check_request_id = s.check_request_id;
+        perform public.mkt_token_check_cleanup(s.check_request_id);   -- the raw reply does not stay in net._http_response
         s.check_result := res; s.checked_at := now(); s.checked_set_at := s.check_for_set_at; s.check_request_id := null;
       elsif s.check_requested_at < now() - interval '2 minutes' then
         res := jsonb_build_object('error', 'لا ردّ من Meta خلال دقيقتين — أعد الفحص');
         update public.mkt_integration_secrets
            set check_result = res, checked_at = now(), checked_set_at = s.check_for_set_at, check_request_id = null
          where integration_id = p_integration and check_request_id = s.check_request_id;
+        perform public.mkt_token_check_cleanup(s.check_request_id);   -- not sent after two minutes ⇒ it does not go out later
         s.check_result := res; s.checked_at := now(); s.checked_set_at := s.check_for_set_at; s.check_request_id := null;
       end if;
     end if;

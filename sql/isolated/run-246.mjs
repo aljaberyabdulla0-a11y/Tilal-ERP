@@ -132,7 +132,15 @@ await mutate("the stale-token guard removed from the status",
   M.slice(M.indexOf("create or replace function public.mkt_integration_token_status"), M.indexOf("-- ------------------------------------------------------------ 7)"))
     .replace("elsif s.checked_set_at is null or s.checked_set_at is distinct from s.set_at or res is null then",
              "elsif s.checked_set_at is null or res is null then"), "T8.2");
+await mutate("no pg_net cleanup (the request/reply with the token stays)",
+  "create or replace function public.mkt_token_check_cleanup(p_req bigint) returns void language sql as 'select null';", "T12.1");
 compare("schema after the mutations (rolled back)", after, await fingerprint(), "first apply");
+
+// The rollback refuses while a candidate exists (it would lose its guard and could be activated)
+await db.exec("begin;");
+await db.exec("insert into public.mkt_integrations (provider, name, page_ref, is_candidate, is_active) values ('meta', 'مرشّح للتراجع', '424242424242', true, false);");
+await raises("246r refuses while a candidate exists", R, "246r: a candidate integration exists");
+await db.exec("rollback;");
 
 await exec("246r rollback", tx(R));
 compare("full schema after rollback", before, await fingerprint(), "pre-246");

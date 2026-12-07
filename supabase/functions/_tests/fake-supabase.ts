@@ -130,6 +130,7 @@ class Query implements PromiseLike<Result> {
   }
   update(p: Row) { this.op = "update"; this.payload = p; return this; }
   eq(col: string, v: unknown) { this.filters.push((r) => valueAt(r, col) === v); return this; }
+  neq(col: string, v: unknown) { this.filters.push((r) => valueAt(r, col) !== v); return this; }
   in(col: string, vs: unknown[]) { this.filters.push((r) => vs.includes(valueAt(r, col))); return this; }
   is(col: string, v: unknown) { this.filters.push((r) => (valueAt(r, col) ?? null) === v); return this; }
   gte(col: string, v: string) { this.filters.push((r) => String(valueAt(r, col) ?? "") >= v); return this; }

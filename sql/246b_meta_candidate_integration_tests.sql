@@ -84,7 +84,9 @@ begin
      or has_function_privilege('anon', 'public.mkt_create_candidate_integration(text,text,text)', 'execute')
      or has_function_privilege('anon', 'public.mkt_check_integration_token(uuid)', 'execute')
      or has_function_privilege('anon', 'public.mkt_integration_token_status(uuid)', 'execute')
-     or has_function_privilege('authenticated', 'public.mkt_integration_secret(uuid)', 'execute') then
+     or has_function_privilege('authenticated', 'public.mkt_integration_secret(uuid)', 'execute')
+     or has_function_privilege('authenticated', 'public.mkt_token_check_cleanup(bigint)', 'execute')
+     or has_function_privilege('anon', 'public.mkt_token_check_cleanup(bigint)', 'execute') then
     f := f || 'T1.2 execute privileges are not the intended minimum'::text;
   end if;
 
@@ -231,6 +233,10 @@ begin
   end if;
   select count(*) into n from public.mkt_integration_secrets where integration_id = i_cand and check_result ? 'user_id';
   if n <> 0 then f := f || 'T7.2 user_id was stored'::text; end if;
+  select count(*) into n from net.http_request_queue where id = v_req;
+  if n <> 0 then f := f || 'T12.1 the request with the token stayed in the queue after the result arrived'::text; end if;
+  select count(*) into n from net._http_response where id = v_req;
+  if n <> 0 then f := f || 'T12.2 the raw reply stayed in net._http_response after collection'::text; end if;
   perform pg_temp.as_user(u_emp);
   begin perform public.mkt_integration_token_status(i_cand); f := f || 'T7.3 an employee read the check state'::text;
   exception when insufficient_privilege then null; end;
@@ -289,6 +295,10 @@ begin
   outs := outs || v::text;
   if v ->> 'state' <> 'فشل الفحص' or v ->> 'error' not like '%دقيقتين%' then f := f || format('T7.8 no reply: %s', v); end if;
   perform pg_temp.as_owner();
+  select count(*) into n from net.http_request_queue where params::text like '%' || tok_cand || '%';
+  if n <> 0 then f := f || 'T12.3 an unsent request (no reply) stayed in the queue with the token'::text; end if;
+  perform pg_temp.as_user(u_mgr);
+  perform pg_temp.as_owner();
 
   -- ===================================================== T8 Replacing the token ⇒ «غير مفحوص» (no old result is carried over)
   -- now() is fixed inside one transaction: shift the check an hour into the past, as if it ran earlier
@@ -316,6 +326,11 @@ begin
   v := public.mkt_integration_token_status(i_cand);
   outs := outs || v::text;
   if v ->> 'state' <> 'غير مفحوص' then f := f || format('T8.3 the old token result applied to the new token: %s', v); end if;
+  perform pg_temp.as_owner();
+  select count(*) into n from net.http_request_queue where id = v_req;
+  select count(*) + n into n from net._http_response where id = v_req;
+  if n <> 0 then f := f || 'T12.4 the old token request/reply stayed after the replacement'::text; end if;
+  perform pg_temp.as_user(u_mgr);
   perform pg_temp.as_owner();
 
   -- ===================================================== T9 The candidate is never chosen: the selection queries as written in the code
@@ -360,12 +375,17 @@ begin
   select count(*) into n from public.mkt_integration_secrets s
    where position(tok_cand in coalesce(s.check_result::text, '')) > 0 or position(tok_cand2 in coalesce(s.check_result::text, '')) > 0;
   if n <> 0 then f := f || 'T11.4 a token in the check result'::text; end if;
+  select count(*) into n from net.http_request_queue
+   where position(tok_cand in params::text || url) > 0 or position(tok_cand2 in params::text || url) > 0 or position(tok_cur in params::text || url) > 0;
+  if n <> 0 then f := f || 'T12.5 a token is still in net.http_request_queue after every check ended'::text; end if;
+  select count(*) into n from net._http_response;
+  if n <> 0 then f := f || format('T12.6 %s raw replies left in net._http_response', n); end if;
   select count(*) into n from public.audit_log where table_name = 'mkt_integrations' and record_id = i_cand and operation = 'INSERT' and actor = u_mgr;
   if n <> 1 then f := f || 'T11.5 creating the candidate is not in audit_log'::text; end if;
 
   -- =====================================================
   if cardinality(f) = 0 then
-    raise exception 'ROLLBACK_OK | T1–T11 (structure+grants, unauthorised create/token/check refused, candidate disabled, no activation/convert even via API, save = Vault only + no request, one debug_token GET for candidate only, reply → names only, token replace resets, selection never picks candidate, nothing else changed, no token in replies/rows/audit)';
+    raise exception 'ROLLBACK_OK | T1–T12 (pg_net cleanup on every ending, structure+grants, unauthorised create/token/check refused, candidate disabled, no activation/convert even via API, save = Vault only + no request, one debug_token GET for candidate only, reply → names only, token replace resets, selection never picks candidate, nothing else changed, no token in replies/rows/audit)';
   else
     raise exception 'FAILED | %', array_to_string(f, ' ; ');
   end if;

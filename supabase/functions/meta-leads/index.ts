@@ -42,24 +42,49 @@
 // Deploy:    supabase functions deploy meta-leads --no-verify-jwt
 // Meta link: https://<project>.supabase.co/functions/v1/meta-leads  (field: leadgen)
 // ============================================================
+//
+// Leadgen routing (this branch): Meta's single Page callback URL is social-agent. social-agent stores the
+// same «بانتظار الجلب» row (_shared/leadgen.ts) BEFORE answering Meta, then forwards the signed raw body
+// here so the lead is fetched at once; if the forward fails, the row waits for the next retry run.
+//
+// Concurrency (webhook, forwarded copy, retry run and sweep can touch one lead at the same time):
+//   • claim — a row is fetched only by the worker that moves `attempts` from n to n+1 (compare-and-set)
+//     and leases it (next_retry_at = now + LEASE). A second worker's claim matches no row ⇒ it stops.
+//   • the move to «جديد» is conditional on the row still being «بانتظار الجلب»/«خطأ»; only the worker
+//     that made that move calls intake_lead ⇒ a lead is converted into CRM at most once.
+// Retry: delays 1, 5, 15, 30, 60, 120, 240, 480 minutes (_shared/leadgen.ts), capped by
+// crm_settings.lead_intake_max_attempts. Then the row stays «خطأ» with next_retry_at = null and a
+// last_error that says so — data kept, shown under «الأخطاء», re-processable from the UI (218).
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import {
+  DEFAULT_MAX_ATTEMPTS, extractLeadgen, isPermanentGraphError, queuedLeadRow, retryDelayMin, type LeadChange,
+} from "../_shared/leadgen.ts";
 
 const GRAPH = "https://graph.facebook.com/v21.0";
 const LEAD_FIELDS = "id,created_time,field_data,ad_id,ad_name,campaign_id,campaign_name,form_id,platform,is_organic";
 const SWEEP_EVERY_MS = 55 * 60 * 1000;
 const SWEEP_FIRST_DAYS = 3;
+const LEASE_MS = 3 * 60 * 1000;
+const GRAPH_TIMEOUT_MS = 15_000;
+const PENDING = ["بانتظار الجلب", "خطأ"];
 
 type Integration = {
   id: string; page_ref: string | null; lead_sweep_at: string | null;
   mapping: { page_id?: string; campaigns?: Record<string, string> } | null;
 };
-type LeadChange = { leadgen_id?: string; page_id?: string; form_id?: string; ad_id?: string; created_time?: number };
 type FieldDatum = { name: string; values: string[] };
 type GraphLead = {
   id?: string; created_time?: string; field_data?: FieldDatum[]; ad_id?: string; ad_name?: string; campaign_id?: string;
-  campaign_name?: string; form_id?: string; platform?: string; is_organic?: boolean; error?: { message?: string };
+  campaign_name?: string; form_id?: string; platform?: string; is_organic?: boolean;
+  error?: { message?: string; code?: number };
 };
-type IntakeRow = { id: string; external_id: string; attempts: number; raw: { webhook?: LeadChange } | null };
+type IntakeRow = {
+  id: string; external_id: string; attempts: number; next_retry_at?: string | null;
+  raw: { webhook?: LeadChange } | null;
+};
+
+/** An error that retrying cannot fix: the row goes straight to the exhausted state. */
+class PermanentLeadError extends Error {}
 
 Deno.serve(async (req) => {
   const url = new URL(req.url);
@@ -102,52 +127,74 @@ Deno.serve(async (req) => {
     return new Response("invalid signature", { status: 401 });
   }
 
-  let body: { object?: string; entry?: { id?: string; changes?: { field?: string; value?: LeadChange }[] }[] };
+  let body: Parameters<typeof extractLeadgen>[0];
   try { body = JSON.parse(raw); } catch { return new Response("ok", { status: 200 }); }
   if (body.object !== "page") return new Response("ok", { status: 200 });
 
   let handled = 0;
-  for (const entry of body.entry ?? []) {
-    for (const ch of entry.changes ?? []) {
-      if (ch.field !== "leadgen" || !ch.value?.leadgen_id) continue;
-      const v = { ...ch.value, page_id: ch.value.page_id ?? entry.id };
-      try {
-        const row = await storeEvent(admin, v);
-        if (row) await processRow(admin, row, v);
-        handled++;
-      } catch (e) {
-        // storeEvent itself failed (the database is unreachable): the only trace left is the log —
-        // and the hourly form sweep, which will pick this lead up from Graph
-        await logError(admin, msg(e), { leadgen_id: v.leadgen_id, page_id: v.page_id });
-      }
+  for (const v of extractLeadgen(body)) {
+    try {
+      const row = await storeEvent(admin, v, "meta-leads");
+      if (row) await processRow(admin, row, v);
+      handled++;
+    } catch (e) {
+      // storeEvent itself failed (the database is unreachable): the only trace left is the log —
+      // and the hourly form sweep, which will pick this lead up from Graph
+      await logError(admin, msg(e), { leadgen_id: v.leadgen_id, page_id: v.page_id });
     }
   }
   return json({ ok: true, handled });
 });
 
-// The webhook event is written before anything else. Returns null when the row is already past
-// fetching (Meta resent an event that was handled).
-async function storeEvent(admin: SupabaseClient, v: LeadChange): Promise<IntakeRow | null> {
+// The webhook event is written before anything else (the same row social-agent writes). Returns null
+// when the row is already past fetching (Meta resent an event that was handled).
+async function storeEvent(admin: SupabaseClient, v: LeadChange, routedBy: "meta-leads" | "sweep"): Promise<IntakeRow | null> {
   const leadId = String(v.leadgen_id);
-  await admin.from("crm_lead_intake").upsert({
-    provider: "meta",
-    external_id: leadId,
-    status: "بانتظار الجلب",
-    received_at: v.created_time ? new Date(v.created_time * 1000).toISOString() : new Date().toISOString(),
-    raw: { webhook: v },
-    form_ref: v.form_id ?? null,
-    ad_ref: v.ad_id ?? null,
-  }, { onConflict: "provider,external_id", ignoreDuplicates: true });
+  const { error: upErr } = await admin.from("crm_lead_intake")
+    .upsert(queuedLeadRow(v, routedBy), { onConflict: "provider,external_id", ignoreDuplicates: true });
+  if (upErr) throw new Error(`حفظ حدث الليد: ${upErr.message}`);
 
   const { data, error } = await admin.from("crm_lead_intake")
-    .select("id, external_id, attempts, raw, status").eq("provider", "meta").eq("external_id", leadId).maybeSingle();
+    .select("id, external_id, attempts, next_retry_at, raw, status").eq("provider", "meta").eq("external_id", leadId).maybeSingle();
   if (error || !data) throw new Error(`حفظ حدث الليد: ${error?.message ?? "لم يُحفظ"}`);
   const row = data as IntakeRow & { status: string };
-  return row.status === "بانتظار الجلب" || row.status === "خطأ" ? row : null;
+  return PENDING.includes(row.status) ? row : null;
 }
 
-// Fetch the lead (unless the sweep already holds it), fill the row, convert it. Failure ⇒ «خطأ» + back-off.
-async function processRow(admin: SupabaseClient, row: IntakeRow, v: LeadChange, prefetched?: GraphLead) {
+// Every live attempt leaves a next_retry_at (lease or back-off). attempts > 0 without one = stopped
+// (exhausted or permanent error) — only «إعادة المعالجة» in the UI (attempts = 0, next_retry_at = now) restarts it.
+const isStopped = (row: IntakeRow) => (row.attempts ?? 0) > 0 && !row.next_retry_at;
+const isDue = (row: IntakeRow) =>
+  !isStopped(row) && (!row.next_retry_at || new Date(row.next_retry_at).getTime() <= Date.now());
+
+/**
+ * Take the row for one fetch attempt: attempts n → n+1 only if it is still n and the row is still
+ * pending, and lease it. Returns the new attempts count, or null when another worker holds the row,
+ * it is waiting for its retry time, or it is no longer pending.
+ */
+async function claim(admin: SupabaseClient, row: IntakeRow): Promise<number | null> {
+  if (!isDue(row)) return null;
+  const attempts = (row.attempts ?? 0) + 1;
+  const { data, error } = await admin.from("crm_lead_intake")
+    .update({ attempts, next_retry_at: new Date(Date.now() + LEASE_MS).toISOString() })
+    .eq("id", row.id).eq("attempts", row.attempts ?? 0).in("status", PENDING)
+    .select("id");
+  if (error) throw new Error(`حجز الليد: ${error.message}`);
+  return ((data ?? []) as unknown[]).length === 1 ? attempts : null;
+}
+
+/**
+ * Fetch the lead (unless the sweep already holds it), fill the row, convert it.
+ * Failure ⇒ «خطأ» + the next step of the schedule, or the exhausted state. Returns false when the row
+ * was not ours to process (held by another worker / not due).
+ */
+async function processRow(admin: SupabaseClient, row: IntakeRow, v: LeadChange, prefetched?: GraphLead): Promise<boolean> {
+  // With the lead's data already in hand (sweep) there is no Graph call to protect: no claim, and the
+  // conditional move to «جديد» below still guarantees a single conversion.
+  const claimed = prefetched ? null : await claim(admin, row);
+  if (!prefetched && claimed === null) return false;
+  const attemptsNow = claimed ?? row.attempts ?? 0;
+
   try {
     let lead = prefetched;
     let integ: Integration | null = null;
@@ -155,22 +202,51 @@ async function processRow(admin: SupabaseClient, row: IntakeRow, v: LeadChange, 
       integ = await pickIntegration(admin, v.page_id ?? null);
       if (!integ) throw new Error("لا تكامل Meta فعّال — أضِفه من شاشة التكاملات بمعرّف الصفحة");
       const token = await integrationToken(admin, integ.id);
-      const res = await fetch(`${GRAPH}/${row.external_id}?fields=${LEAD_FIELDS}`, { headers: { Authorization: `Bearer ${token}` } });
-      lead = await res.json().catch(() => ({})) as GraphLead;
-      if (!res.ok) throw new Error(`Meta ${res.status}: ${lead.error?.message ?? "تعذّرت قراءة الليد"}`);
+      lead = await fetchLead(row.external_id, token);
     }
     integ ??= await pickIntegration(admin, v.page_id ?? null);
     await fillAndConvert(admin, row, v, lead, integ);
   } catch (e) {
-    const attempts = (row.attempts ?? 0) + 1;
-    const backoffMin = 5 * 2 ** Math.min(attempts - 1, 7);
-    await admin.from("crm_lead_intake").update({
-      status: "خطأ",
-      attempts,
-      last_error: msg(e).slice(0, 1000),
-      next_retry_at: new Date(Date.now() + backoffMin * 60_000).toISOString(),
-    }).eq("id", row.id);
+    await recordFailure(admin, row, attemptsNow, claimed !== null, e);
   }
+  return true;
+}
+
+async function fetchLead(leadId: string, token: string): Promise<GraphLead> {
+  let res: Response;
+  try {
+    res = await fetch(`${GRAPH}/${leadId}?fields=${LEAD_FIELDS}`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(GRAPH_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new Error(`Meta: تعذّر الاتصال (${msg(e)})`);     // network / timeout — retried
+  }
+  const lead = await res.json().catch(() => ({})) as GraphLead;
+  if (!res.ok) {
+    const text = `Meta ${res.status}: ${lead.error?.message ?? "تعذّرت قراءة الليد"}`;
+    throw isPermanentGraphError(res.status, lead.error?.code) ? new PermanentLeadError(text) : new Error(text);
+  }
+  return lead;
+}
+
+/**
+ * The failed attempt, written only if nobody else moved the row meanwhile (same attempts, still pending).
+ * `claimed`: the attempt was already counted by claim(); otherwise (sweep) it is counted here.
+ */
+async function recordFailure(admin: SupabaseClient, row: IntakeRow, attemptsNow: number, claimed: boolean, e: unknown) {
+  const attempts = claimed ? attemptsNow : attemptsNow + 1;
+  const { data: maxSetting } = await admin.rpc("crm_setting_int", { p_key: "lead_intake_max_attempts", p_default: DEFAULT_MAX_ATTEMPTS });
+  const max = Number(maxSetting ?? DEFAULT_MAX_ATTEMPTS);
+  const exhausted = e instanceof PermanentLeadError || attempts >= max;
+  const reason = msg(e).slice(0, 900);
+  await admin.from("crm_lead_intake").update({
+    status: "خطأ",
+    attempts,
+    last_error: exhausted
+      ? `توقّفت إعادة المحاولة (${e instanceof PermanentLeadError ? "خطأ لا يُصلحه التكرار" : `${attempts}/${max} محاولات`}): ${reason}`
+      : reason,
+    next_retry_at: exhausted ? null : new Date(Date.now() + retryDelayMin(attempts) * 60_000).toISOString(),
+  }).eq("id", row.id).eq("attempts", claimed ? attemptsNow : row.attempts ?? 0).in("status", PENDING);
 }
 
 async function fillAndConvert(admin: SupabaseClient, row: IntakeRow, v: LeadChange, lead: GraphLead, integ: Integration | null) {
@@ -204,7 +280,9 @@ async function fillAndConvert(admin: SupabaseClient, row: IntakeRow, v: LeadChan
   campaignCode ??= (String(lead.campaign_name ?? "").toLowerCase().match(/cmp-\d{4}/) ?? [null])[0];
 
   const source = lead.platform === "ig" ? "instagram" : "facebook";
-  const { error } = await admin.from("crm_lead_intake").update({
+  // Conditional: only a row still waiting for its details becomes «جديد». If another worker got there
+  // first, nothing is updated and intake_lead is not called again — one conversion per lead.
+  const { data: moved, error } = await admin.from("crm_lead_intake").update({
     status: "جديد",
     received_at: lead.created_time ?? undefined,
     name, phone, email,
@@ -221,8 +299,10 @@ async function fillAndConvert(admin: SupabaseClient, row: IntakeRow, v: LeadChan
               campaign_id: lead.campaign_id ?? null, campaign_name: lead.campaign_name ?? null, page_id: v.page_id ?? null },
       extra,
     },
-  }).eq("id", row.id);
+    next_retry_at: null,
+  }).eq("id", row.id).in("status", PENDING).select("id");
   if (error) throw new Error(`حفظ الليد: ${error.message}`);
+  if (((moved ?? []) as unknown[]).length !== 1) return;
 
   // intake_lead never throws for a data problem (218): a failure there becomes «خطأ» and the database retries it
   const { error: e2 } = await admin.rpc("intake_lead", { p_intake_id: row.id });
@@ -231,18 +311,18 @@ async function fillAndConvert(admin: SupabaseClient, row: IntakeRow, v: LeadChan
 
 // ===== retry: rows still without details =====
 async function retryPending(admin: SupabaseClient): Promise<number> {
-  const { data: max } = await admin.rpc("crm_setting_int", { p_key: "lead_intake_max_attempts", p_default: 6 });
+  const { data: max } = await admin.rpc("crm_setting_int", { p_key: "lead_intake_max_attempts", p_default: DEFAULT_MAX_ATTEMPTS });
   const { data } = await admin.from("crm_lead_intake")
     .select("id, external_id, attempts, raw, next_retry_at")
-    .eq("provider", "meta").in("status", ["بانتظار الجلب", "خطأ"]).is("phone", null)
-    .lt("attempts", Number(max ?? 6))
-    .order("received_at").limit(50);
-  const due = ((data ?? []) as (IntakeRow & { next_retry_at: string | null })[])
-    .filter((r) => !r.next_retry_at || new Date(r.next_retry_at).getTime() <= Date.now());
-  for (const row of due) {
-    await processRow(admin, row, { ...(row.raw?.webhook ?? {}), leadgen_id: row.external_id });
+    .eq("provider", "meta").in("status", PENDING).is("phone", null)
+    .lt("attempts", Number(max ?? DEFAULT_MAX_ATTEMPTS))
+    .order("received_at").limit(200);
+  // Not due, stopped, or leased by a running worker ⇒ skipped; claim() settles any remaining race
+  let done = 0;
+  for (const row of ((data ?? []) as IntakeRow[]).filter(isDue)) {
+    if (await processRow(admin, row, { ...(row.raw?.webhook ?? {}), leadgen_id: row.external_id })) done++;
   }
-  return due.length;
+  return done;
 }
 
 // ===== sweep: what the webhook never delivered =====
@@ -295,7 +375,7 @@ async function sweepIntegration(admin: SupabaseClient, integ: Integration, page:
     for (const lead of leads) {
       if (!lead.id || done.has(String(lead.id))) continue;
       const v: LeadChange = { leadgen_id: String(lead.id), page_id: page, form_id: form.id, ad_id: lead.ad_id };
-      const row = await storeEvent(admin, { ...v, created_time: lead.created_time ? Math.floor(new Date(lead.created_time).getTime() / 1000) : undefined });
+      const row = await storeEvent(admin, { ...v, created_time: lead.created_time ? Math.floor(new Date(lead.created_time).getTime() / 1000) : undefined }, "sweep");
       if (!row) continue;
       await processRow(admin, row, v, lead);
       written++;

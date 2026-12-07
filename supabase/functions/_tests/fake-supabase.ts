@@ -46,6 +46,8 @@ export class FakeDb {
   rpcCalls: { name: string; args: Record<string, unknown> }[] = [];
   /** يُنادى بعد كل إدراج ناجح — لمحاكاة حدث يصل أثناء انتظار الدالّة */
   onInsert?: (table: string, row: Row) => void;
+  /** يُنادى بعد كل قراءة (بالنسخ المعادة) — لمحاكاة Worker آخر يغيّر الصفّ بين القراءة والكتابة */
+  onSelect?: (table: string, rows: Row[]) => void;
   private seq = 0;
 
   rows(table: string): Row[] {
@@ -164,7 +166,9 @@ class Query implements PromiseLike<Result> {
         });
       }
       if (this.max !== null) rows = rows.slice(0, this.max);
-      return this.shape(rows);
+      const out = this.shape(rows);
+      this.db.onSelect?.(this.table, rows);
+      return out;
     }
     if (this.op === "insert") {
       const list = Array.isArray(this.payload) ? this.payload : [this.payload as Row];

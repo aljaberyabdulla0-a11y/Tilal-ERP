@@ -106,7 +106,9 @@ describe("الويبهوك: احفظ أولاً، ثم اجلب، ثم حوّل"
     expect(row).toMatchObject({ status: "خطأ", attempts: 1, phone: null });
     expect(String(row.last_error)).toContain("Meta 403: (#200) Requires leads_retrieval permission");
     const retryAt = new Date(String(row.next_retry_at)).getTime();
-    expect(retryAt - t0).toBeGreaterThanOrEqual(5 * 60_000 - 1000);   // تراجع أُسّي يبدأ بخمس دقائق
+    // تغيير مقصود (فرع fix/meta-leadgen-routing): الجدول 1، 5، 15، 30، 60، 120، 240، 480 دقيقة — كان 5، 10، 20…
+    expect(retryAt - t0).toBeGreaterThanOrEqual(60_000 - 1000);
+    expect(retryAt - t0).toBeLessThan(2 * 60_000);
     expect(conversions()).toBe(0);
   });
 

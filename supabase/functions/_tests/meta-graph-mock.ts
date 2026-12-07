@@ -60,14 +60,18 @@ export class MetaState {
 }
 
 /** قاعدة وهمية بحالة الإنتاج: تكامل Meta واحد بصفحة، سرّ مجدول في Vault، وintake_lead بسلوكه الحقيقي (لا يحوّل مرتين) */
-export function freshDb(opts: { withIntegration?: boolean; withToken?: boolean } = {}): { db: FakeDb; conversions: () => number } {
+export function freshDb(
+  opts: { withIntegration?: boolean; withToken?: boolean; settings?: Record<string, number> } = {},
+): { db: FakeDb; conversions: () => number } {
   const db = new FakeDb();
+  // crm_settings كما على الإنتاج (قراءة ٢٠٢٦-١٢-٠٧): lead_intake_max_attempts = 6
+  const settings: Record<string, number> = { lead_intake_max_attempts: 6, ...(opts.settings ?? {}) };
   let converted = 0;
   if (opts.withIntegration !== false) {
     db.seed("mkt_integrations", [{ id: INTEG, provider: "meta", is_active: true, page_ref: PAGE, mapping: {}, lead_sweep_at: null }]);
   }
   db.rpcs.mkt_cron_secret_ok = ({ p_secret }) => p_secret === CRON_OK;
-  db.rpcs.crm_setting_int = ({ p_default }) => p_default;
+  db.rpcs.crm_setting_int = ({ p_key, p_default }) => settings[String(p_key)] ?? p_default;
   db.rpcs.mkt_integration_secret = () => (opts.withToken === false ? null : "PAGE_TOKEN");
   // intake_lead (079/218): يقفل الصف؛ إن لم يكن «جديد» يعيد العميل نفسه بلا تحويل ثانٍ
   db.rpcs.intake_lead = ({ p_intake_id }) => {

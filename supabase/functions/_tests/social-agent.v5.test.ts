@@ -205,11 +205,14 @@ describe("v5 — بوّابة الويبهوك", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("حدث leadgen على كائن page يُتجاهل (لا messaging) — ليدات النماذج لا تمرّ من هنا", async () => {
+  // تغيير مقصود (فرع fix/meta-leadgen-routing): v5 كان يتجاهل الحدث بصمت (الليد يضيع).
+  // الآن يُحفظ في الطابور ويُوجَّه — التفاصيل في social-agent.leadgen.test.ts. ما لم يتغيّر: لا محادثة ولا Claude.
+  it("حدث leadgen على كائن page ⇒ صفّ في طابور الليدات، لا محادثة ولا ردّ", async () => {
     const res = await call(signed({ object: "page", entry: [{ id: PAGE_ID, changes: [{ field: "leadgen", value: { leadgen_id: "L1" } }] }] }));
     expect(res.status).toBe(200);
-    expect(rows("crm_lead_intake")).toHaveLength(0);
+    expect(rows("crm_lead_intake")).toEqual([expect.objectContaining({ provider: "meta", external_id: "L1", status: "بانتظار الجلب" })]);
     expect(rows("social_agent_threads")).toHaveLength(0);
+    expect(claudeCalls()).toHaveLength(0);
   });
 
   it("صفحة غير مسجّلة أو غير فعّالة ⇒ لا محادثة ولا ردّ", async () => {

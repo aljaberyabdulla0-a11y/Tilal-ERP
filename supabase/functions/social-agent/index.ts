@@ -27,10 +27,16 @@
 // Meta link: https://edgblrqkushnznhmuxln.supabase.co/functions/v1/social-agent
 //            Messenger fields: messages, messaging_postbacks · Instagram: messages
 // ============================================================
+//
+// Lead Ads (this branch): the same callback also receives entry[].changes[field=leadgen]. Those are
+// written to crm_lead_intake («بانتظار الجلب», provider 'meta') before the 200 — 503 if that write fails
+// — and forwarded to meta-leads, which fetches and converts them (and retries them every 15 minutes).
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { extractLeadgen, queuedLeadRow, type LeadChange } from "../_shared/leadgen.ts";
 
 const GRAPH = "https://graph.facebook.com/v21.0";
 const ANTHROPIC = "https://api.anthropic.com/v1/messages";
+const ROUTE_TIMEOUT_MS = 25_000;
 const DEBOUNCE_MS = 4000;
 const ECHO_WAIT_MS = 5000;
 const MAX_TOOL_ROUNDS = 4;
@@ -77,7 +83,10 @@ Deno.serve(async (req) => {
     return new Response("invalid signature", { status: 401 });
   }
 
-  let body: { object?: string; entry?: { id?: string; messaging?: MetaMessaging[] }[] };
+  let body: {
+    object?: string;
+    entry?: { id?: string; messaging?: MetaMessaging[]; changes?: { field?: string; value?: LeadChange }[] }[];
+  };
   try { body = JSON.parse(raw); } catch { return new Response("ok", { status: 200 }); }
 
   const platform: Platform | null = body.object === "page" ? "messenger" : body.object === "instagram" ? "instagram" : null;
@@ -86,6 +95,22 @@ Deno.serve(async (req) => {
   const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
     auth: { persistSession: false },
   });
+
+  // Lead Ads (entry[].changes[field=leadgen]) — this URL is the Page callback, so form leads arrive here
+  // too. Each one is written to the durable queue (crm_lead_intake «بانتظار الجلب») BEFORE Meta gets its
+  // answer; if that write fails Meta gets 503 and redelivers. A lead is never treated as a message.
+  const leads = extractLeadgen(body);
+  let leadsStored = true;
+  if (leads.length) {
+    try {
+      await queueLeads(admin, leads);
+    } catch (e) {
+      leadsStored = false;
+      await logError(admin, `حفظ ليد النموذج: ${e instanceof Error ? e.message : String(e)}`, {
+        stage: "leadgen_store", leadgen_ids: leads.map((l) => l.leadgen_id),
+      }).catch(() => {});
+    }
+  }
 
   // Meta wants a fast response; Claude's work goes on after the response
   const work = (async () => {
@@ -99,10 +124,51 @@ Deno.serve(async (req) => {
       }
     }
   })();
-  if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work); else await work;
+  // The stored leads are handed to meta-leads now (fetch from Graph + convert). Independent of the
+  // message work above so neither waits for the other; a failure only delays the lead to the next
+  // meta-leads-retry run, which picks up every queued row.
+  const route = leads.length && leadsStored
+    ? routeLeads(admin, raw, req.headers.get("x-hub-signature-256") ?? "", leads)
+    : Promise.resolve();
+  if (typeof EdgeRuntime !== "undefined") {
+    EdgeRuntime.waitUntil(work);
+    EdgeRuntime.waitUntil(route);
+  } else {
+    await Promise.all([work, route]);
+  }
 
-  return new Response("ok", { status: 200 });
+  // 503 ⇒ Meta redelivers the whole batch. Messages in it are not handled twice (external_mid is unique).
+  return leadsStored ? new Response("ok", { status: 200 }) : new Response("lead not stored", { status: 503 });
 });
+
+// ============================================================ Lead Ads (leadgen)
+async function queueLeads(admin: SupabaseClient, leads: LeadChange[]) {
+  for (const v of leads) {
+    // ignoreDuplicates: a redelivered event, or one meta-leads / the sweep already wrote, is a no-op
+    const { error } = await admin.from("crm_lead_intake")
+      .upsert(queuedLeadRow(v, "social-agent"), { onConflict: "provider,external_id", ignoreDuplicates: true });
+    if (error) throw new Error(error.message);
+  }
+}
+
+// Forward the original body with Meta's own signature: meta-leads verifies it with the same
+// META_APP_SECRET, so no new secret is needed. meta-leads finds the queued row and processes it.
+async function routeLeads(admin: SupabaseClient, raw: string, signature: string, leads: LeadChange[]) {
+  const context = { stage: "leadgen_route", leadgen_ids: leads.map((l) => l.leadgen_id) };
+  try {
+    const res = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/meta-leads`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-hub-signature-256": signature },
+      body: raw,
+      signal: AbortSignal.timeout(ROUTE_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      await logError(admin, `توجيه ليد النموذج إلى meta-leads: ${res.status} — يبقى في الطابور لإعادة المحاولة`, context);
+    }
+  } catch (e) {
+    await logError(admin, `توجيه ليد النموذج إلى meta-leads: ${e instanceof Error ? e.message : String(e)} — يبقى في الطابور لإعادة المحاولة`, context);
+  }
+}
 
 // ============================================================ one event
 async function handleEvent(admin: SupabaseClient, platform: Platform, entryId: string, ev: MetaMessaging) {

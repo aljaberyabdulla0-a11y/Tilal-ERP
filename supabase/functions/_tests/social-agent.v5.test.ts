@@ -517,3 +517,49 @@ describe("v5 — الفشل (الثغرات الموثّقة كما هي)", () =
     expect(thread()!.last_bot_msg_at).toBeNull();
   });
 });
+
+// ============================================================ 246: a candidate integration for the same page
+// The candidate (sql/246) is a second Meta integration for the same page, disabled, with a different token in Vault.
+// social-agent takes the token from social_agent_pages.integration_id only, never from mkt_integrations,
+// so the candidate's presence (even first in the table) changes nothing.
+describe("246 — a candidate integration for the same page is not used by social-agent", () => {
+  const CAND = "99999999-9999-4999-8999-999999999999";
+  let asked: string[];
+  beforeEach(() => {
+    asked = [];
+    // The candidate first in the table; the current integration after it, as when ordering is not guaranteed
+    db.seed("mkt_integrations", [
+      { id: CAND, provider: "meta", name: "Tilal Meta Candidate", page_ref: PAGE_ID, ig_ref: IG_ID, is_candidate: true, is_active: false },
+      { id: INTEG, provider: "meta", name: "تلال ماسنجر", page_ref: PAGE_ID, is_candidate: false, is_active: true },
+    ]);
+    db.rpcs.mkt_integration_secret = ({ p_integration }) => {
+      asked.push(String(p_integration));
+      return p_integration === INTEG ? "PAGE_TOKEN" : "CANDIDATE_TOKEN";
+    };
+  });
+
+  it("Messenger: the reply goes out with the current integration token, not the candidate's", async () => {
+    claudeQueue.push(claudeText("أهلاً"));
+    expect((await call(signed(event("page", PAGE_ID, [textMsg("mid.c1", "مرحبا")])))).status).toBe(200);
+    expect(graphSends()).toHaveLength(1);
+    expect(graphSends()[0].init?.headers).toMatchObject({ Authorization: "Bearer PAGE_TOKEN" });
+    expect(asked).not.toContain(CAND);
+    expect(JSON.stringify(calls)).not.toContain("CANDIDATE_TOKEN");
+    expect(rows("social_agent_pages")[0].integration_id).toBe(INTEG);
+  });
+
+  it("Instagram: the same", async () => {
+    claudeQueue.push(claudeText("أهلاً"));
+    await call(signed(event("instagram", IG_ID, [textMsg("ig.c1", "hello", CUSTOMER, IG_ID)])));
+    expect(graphSends().length).toBeGreaterThan(0);
+    for (const s of graphSends()) expect(s.init?.headers).toMatchObject({ Authorization: "Bearer PAGE_TOKEN" });
+    expect(asked).not.toContain(CAND);
+    expect(JSON.stringify(calls)).not.toContain("CANDIDATE_TOKEN");
+  });
+
+  it("social-agent does not read mkt_integrations at all (the token comes from the page row only)", async () => {
+    const src = (await import("node:fs")).readFileSync(new URL("../social-agent/index.ts", import.meta.url), "utf8");
+    expect(src).not.toMatch(/from\(\s*["']mkt_integrations["']\s*\)/);
+    expect(src).toMatch(/mkt_integration_secret", \{ p_integration: page\.integration_id \}/);
+  });
+});

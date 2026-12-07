@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:edge": "vitest run --config vitest.edge.config.ts",
-    "test:sql237": "node sql/isolated/run-237.mjs"
+    "test:sql237": "node sql/isolated/run-237.mjs",
+    "test:sql246": "node sql/isolated/run-246.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",

@@ -1,7 +1,7 @@
 -- ============================================================
 -- فحص رمز Meta المرشّح قبل أن يحلّ محلّ رمز الإنتاج — قراءة فقط (GET على Meta)
 --
--- المرشّح: تكامل Meta ثانٍ أُنشئ من شاشة التكاملات باسم يحتوي «مرشّح»، معطَّل (is_active = false)،
+-- المرشّح: تكامل Meta ثانٍ أُنشئ من بطاقة «تكامل Meta المرشّح» (sql/246: is_candidate = true، معطَّل دائماً)،
 -- ورمزه محفوظ عبر «اضبط المفتاح» في سرّ Vault مستقل. رمز الإنتاج الحالي لا يُلمس.
 --
 -- الرمز يُقرأ داخل الاستعلام ويُرسل من القاعدة (pg_net) — لا يظهر في أي ناتج ولا يُكتب في ملف.
@@ -13,7 +13,7 @@
 -- (أ) إرسال الطلبات
 with c as (
   select i.id, i.page_ref from public.mkt_integrations i
-   where i.provider = 'meta' and i.name like '%مرشّح%'
+   where i.provider = 'meta' and i.is_candidate          -- 246. الاسم المقترح «Tilal Meta Candidate» لا يحوي «مرشّح»
    order by i.created_at desc limit 1
 ), tok as (
   select ds.decrypted_secret t

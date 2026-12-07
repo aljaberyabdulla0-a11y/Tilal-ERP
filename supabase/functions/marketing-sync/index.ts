@@ -202,9 +202,18 @@ async function syncOne(admin: SupabaseClient, it: Integration): Promise<{ rows: 
   return { rows: res.ok, meta: { currency, rate, fetched: rows.length, failed: res.failed, ad_campaigns: camps.length } };
 }
 
-// اشتراك صفحة فيسبوك بالتطبيق في حقل leadgen — بدونه لا يرسل Meta ليدات النماذج
-// إلى meta-leads ولو ضُبط الويبهوك في التطبيق. يحتاج رمز الصفحة: يُشتقّ من رمز
-// System User له صلاحيات الصفحة، وإلا فالرمز المحفوظ رمز صفحة أصلاً.
+// اشتراك صفحة فيسبوك بالتطبيق في حقل leadgen — بدونه لا يرسل Meta ليدات النماذج.
+// يحتاج رمز الصفحة: يُشتقّ من رمز System User له صلاحيات الصفحة، وإلا فالرمز المحفوظ رمز صفحة أصلاً.
+//
+// ⚠️ POST /{page}/subscribed_apps «يستبدل» قائمة حقول التطبيق على الصفحة، لا يضيف إليها. النسخة
+// السابقة كانت ترسل subscribed_fields=leadgen وحدها ⇒ تُسقط messages وmessaging_postbacks فيتوقّف
+// social-agent (الـAgent) عن استقبال رسائل ماسنجر. الآن:
+//   1) يُقرأ التطبيق صاحب الرمز (GET /app) واشتراكاته الحالية على الصفحة (GET subscribed_apps).
+//      فشل أيّ قراءة ⇒ توقّف بلا POST.
+//   2) leadgen موجود ⇒ لا POST (العملية متكرّرة بلا أثر — idempotent).
+//   3) غير ذلك ⇒ POST بكل الحقول الحالية + leadgen، ثم قراءة ثانية تتحقّق أن كل حقل ما زال موجوداً.
+// POST يمسّ اشتراك التطبيق صاحب الرمز وحده؛ اشتراكات التطبيقات الأخرى على الصفحة لا تُقرأ للكتابة ولا تُلمس.
+// لا يُكتب رمزٌ في أي رسالة أو سجلّ (الرمز في ترويسة Authorization فقط).
 async function subscribePage(admin: SupabaseClient, it: Integration): Promise<string> {
   if (it.provider !== "meta") throw new Error("الاشتراك لتكامل Meta");
   if (!it.page_ref || !/^\d+$/.test(it.page_ref)) throw new Error("أضِف للتكامل معرّف صفحة فيسبوك (أرقام) — «عدّل»");
@@ -219,16 +228,57 @@ async function subscribePage(admin: SupabaseClient, it: Integration): Promise<st
     if (typeof p.name === "string") pageName = p.name;
   } catch { /* رمز صفحة أصلاً — يُجرَّب كما هو */ }
 
+  // (1) قراءة فقط — أي فشل هنا يوقف العملية قبل أي كتابة
+  let appId: string;
+  let current: string[] | null;
+  try {
+    const app = await graph(`${GRAPH}/app?fields=id,name`, pageToken);
+    appId = String(app.id ?? "");
+    if (!appId) throw new Error("لم يُعرف التطبيق صاحب الرمز");
+    current = await appFields(it.page_ref, appId, pageToken);
+  } catch (e) {
+    throw new Error(`تعذّرت قراءة الاشتراكات الحالية — لم يُرسل أي تعديل إلى Meta. ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const kept = current ?? [];
+
+  // (2) موجود ⇒ لا شيء يُرسل
+  if (kept.includes("leadgen")) {
+    return `صفحة «${pageName}» مشتركة بالليدات مسبقاً — لم يُرسل أي تعديل (الحقول: ${kept.join("، ")})`;
+  }
+
+  // (3) الاتحاد: كل ما هو موجود + leadgen
+  const wanted = [...kept, "leadgen"];
   const res = await fetch(`${GRAPH}/${it.page_ref}/subscribed_apps`, {
     method: "POST",
     headers: { Authorization: `Bearer ${pageToken}`, "Content-Type": "application/x-www-form-urlencoded" },
-    body: "subscribed_fields=leadgen",
+    body: new URLSearchParams({ subscribed_fields: wanted.join(",") }).toString(),
   });
   const json = await res.json().catch(() => ({})) as { success?: boolean; error?: { message?: string } };
   if (!res.ok || json.success !== true) {
     throw new Error(`Meta: ${json.error?.message ?? res.status} — الرمز يحتاج pages_manage_metadata و leads_retrieval على الصفحة`);
   }
-  return `اشتُركت صفحة «${pageName}» بالليدات — جرّبها بأداة اختبار ليدات ميتا`;
+
+  // التحقّق: قراءة ثانية — لا حقل ناقص
+  let after: string[];
+  try {
+    after = (await appFields(it.page_ref, appId, pageToken)) ?? [];
+  } catch (e) {
+    throw new Error(`أُرسل الاشتراك لكن تعذّرت قراءة النتيجة للتحقّق — راجِع اشتراكات الصفحة: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const missing = wanted.filter((f) => !after.includes(f));
+  if (missing.length) {
+    throw new Error(`تحقّق فاشل بعد الاشتراك: حقول غير موجودة الآن: ${missing.join("، ")} — الحالية: ${after.join("، ") || "لا شيء"}`);
+  }
+  return `اشتُركت صفحة «${pageName}» بالليدات مع الإبقاء على: ${kept.join("، ") || "لا حقول سابقة"} — جرّبها بأداة اختبار ليدات ميتا`;
+}
+
+/** حقول اشتراك تطبيق واحد على الصفحة (null = التطبيق غير مشترك). يرمي عند فشل القراءة. */
+async function appFields(pageId: string, appId: string, pageToken: string): Promise<string[] | null> {
+  const list = await graph(`${GRAPH}/${pageId}/subscribed_apps`, pageToken);
+  const apps = (list.data ?? []) as { id?: string | number; subscribed_fields?: unknown }[];
+  const mine = apps.find((a) => String(a.id ?? "") === appId);
+  if (!mine) return null;
+  return Array.isArray(mine.subscribed_fields) ? mine.subscribed_fields.map(String) : [];
 }
 
 async function graph(u: string, token: string): Promise<Record<string, unknown>> {

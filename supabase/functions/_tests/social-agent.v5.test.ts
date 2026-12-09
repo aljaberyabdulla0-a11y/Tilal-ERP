@@ -9,6 +9,7 @@
 // لا يرسل شيئاً لأي خدمة، ولا يلمس قاعدة حقيقية.
 // ============================================================
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { runToEnd } from "./drive-timers";
 import { createHmac } from "node:crypto";
 import { FakeDb, type Row } from "./fake-supabase";
 
@@ -71,17 +72,7 @@ const textMsg = (mid: string, text: string, from = CUSTOMER, to = PAGE_ID) =>
 
 /** يشغّل الطلب ويدفع المؤقّتات (انتظار ٤ ث و٥ ث داخل الدالّة) حتى ينتهي */
 async function call(req: Request): Promise<Response> {
-  let done = false;
-  let res: Response | undefined;
-  let err: unknown;
-  handler(req).then((r) => { res = r; done = true; }, (e) => { err = e; done = true; });
-  for (let i = 0; i < 400 && !done; i++) {
-    await vi.advanceTimersByTimeAsync(250);
-    await new Promise((r) => setImmediate(r));
-  }
-  if (err) throw err;
-  if (!done) throw new Error("handler did not finish");
-  return res!;
+  return runToEnd(() => handler(req));
 }
 
 const claudeCalls = () => calls.filter((c) => c.url === ANTHROPIC);

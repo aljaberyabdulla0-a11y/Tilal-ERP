@@ -7,6 +7,7 @@
 // لا شبكة ولا قاعدة حقيقية؛ لا نداء لـMeta ولا لـClaude.
 // ============================================================
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { runToEnd } from "./drive-timers";
 import { ENV as META_ENV, GRAPH, PAGE, MetaState, freshDb, signed, leadgenEvent, lead, intake, cronRequest } from "./meta-graph-mock";
 import type { FakeDb, Row } from "./fake-supabase";
 
@@ -46,17 +47,7 @@ const toSocialAgent = (body: unknown) => signed(body, "https://fake.supabase/fun
 
 /** يشغّل الطلب ويدفع مؤقّتات social-agent (انتظار ٤ ث للتجميع) حتى ينتهي */
 async function call(req: Request): Promise<Response> {
-  let done = false;
-  let res: Response | undefined;
-  let err: unknown;
-  socialAgent(req).then((r) => { res = r; done = true; }, (e) => { err = e; done = true; });
-  for (let i = 0; i < 400 && !done; i++) {
-    await vi.advanceTimersByTimeAsync(250);
-    await new Promise((r) => setImmediate(r));
-  }
-  if (err) throw err;
-  if (!done) throw new Error("handler did not finish");
-  return res!;
+  return runToEnd(() => socialAgent(req));
 }
 
 function setup() {

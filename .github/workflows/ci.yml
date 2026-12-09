@@ -51,6 +51,14 @@ jobs:
       - name: اختبارات المنطق الخالص
         run: npm test
 
+      # دوال الحافة (social-agent، meta-leads، marketing-sync) على قاعدة وهمية ومحاكي Graph.
+      # كانت خارج CI لأن ٤ اختبارات تتذبذب؛ أُصلح ذلك بـ_tests/drive-timers.ts (حدّ بالوقت الحقيقي).
+      - name: أنواع دوال الحافة
+        run: npx tsc -p tsconfig.edge.json --noEmit
+
+      - name: اختبارات دوال الحافة
+        run: npm run test:edge
+
       # ⚠️ البناء يحتاج متغيّرات Supabase. قيمٌ صوريّة تكفي: البناء
       #    لا يتصل بالقاعدة، لكنه يفشل إن غابت المتغيّرات أصلاً.
       #    ولا سرّ حقيقي في CI — فحصٌ لا يحتاج بيانات لا يُعطاها.

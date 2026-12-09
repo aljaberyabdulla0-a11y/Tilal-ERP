@@ -7,6 +7,7 @@
 // الأولى يُحفظ بعد الثانية.
 // ============================================================
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { runToEnd } from "./drive-timers";
 import { createHmac } from "node:crypto";
 import { FakeDb, type Row } from "./fake-supabase";
 
@@ -45,15 +46,7 @@ const inbound = (mid: string, text: string) =>
   signed({ object: "page", entry: [{ id: PAGE_ID, messaging: [{ sender: { id: CUSTOMER }, recipient: { id: PAGE_ID }, message: { mid, text } }] }] });
 
 async function call(req: Request): Promise<Response> {
-  let done = false; let res: Response | undefined; let err: unknown;
-  handler(req).then((r) => { res = r; done = true; }, (e) => { err = e; done = true; });
-  for (let i = 0; i < 400 && !done; i++) {
-    await vi.advanceTimersByTimeAsync(250);
-    await new Promise((r) => setImmediate(r));
-  }
-  if (err) throw err;
-  if (!done) throw new Error("handler did not finish");
-  return res!;
+  return runToEnd(() => handler(req));
 }
 
 const thread = (): Row => db.rows("social_agent_threads")[0];

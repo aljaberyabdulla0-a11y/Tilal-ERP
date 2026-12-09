@@ -86,6 +86,14 @@ export default async function ProjectInventoryPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* ملف المشروع (sql/247): الموقع والمساحات والخطط وكل ما يُسأل عنه */}
+          <Link
+            href={`/dashboard/knowledge/${project.id}`}
+            className="inline-flex items-center gap-1 rounded-lg border border-brand-300 bg-brand-50 px-4 py-2 text-sm font-medium text-brand-700 transition hover:bg-brand-100"
+          >
+            <span className="material-symbols-outlined text-[18px]">menu_book</span>
+            ملف المشروع
+          </Link>
           {/* خطط الدفع لكل من يرى المشروع: المبيعات ترى المعتمدة (sql/232) */}
           <Link
             href={`/dashboard/projects/${project.id}/payment-plans`}

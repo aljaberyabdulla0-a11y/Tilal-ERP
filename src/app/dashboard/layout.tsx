@@ -207,6 +207,8 @@ export default async function DashboardLayout({
           ? ["/dashboard/crm"]
           : ["/dashboard/crm", "/dashboard/clients", "/dashboard/units"],
       },
+      // بنك المعلومات (sql/247): مدير التسويق يحرّره، والبقية يقرؤون
+      { href: "/dashboard/knowledge", label: "بنك المعلومات", icon: "menu_book", prefixes: ["/dashboard/knowledge"] },
       ...(marketing
         ? [
             { href: "/dashboard/chat", label: t.nav.chat, icon: "chat", prefixes: ["/dashboard/chat"], badge: "chat" as const },
@@ -269,6 +271,12 @@ export default async function DashboardLayout({
     ...(followup || rm || accountant || hr
       ? []
       : [{ href: "/dashboard/projects", label: t.nav.projects, icon: "apartment", prefixes: ["/dashboard/projects"] }]),
+
+    // بنك المعلومات (sql/247): كل ما يُسأل عنه في المشاريع — لكل من يكلّم زبوناً أو وسيطاً.
+    // الرؤية من القاعدة: كلٌّ يرى معلومات المشاريع التي يراها.
+    ...(accountant || hr
+      ? []
+      : [{ href: "/dashboard/knowledge", label: "بنك المعلومات", icon: "menu_book", prefixes: ["/dashboard/knowledge"] }]),
 
     { href: "/dashboard/tasks", label: t.nav.tasks, icon: "checklist", prefixes: ["/dashboard/tasks"] },
     // المتابعة والتصعيد (sql/231): لكل موظف — ما عليه، وما صُعِّد إليه، وفريقه. الرؤية من القاعدة.

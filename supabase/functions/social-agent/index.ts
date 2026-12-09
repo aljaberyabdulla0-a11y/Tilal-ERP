@@ -17,7 +17,8 @@
 //     (an echo message without app_id), or when the Agent itself hands over (handoff_to_human).
 //   • Instagram echoes of the Agent's own replies arrive without app_id too: an echo whose text matches a recent
 //     Agent reply in the same thread is ignored (it is not an employee taking over).
-//   • The Agent answers only from social_agent_kb. What isn't there ⇒ it says the team will clarify and asks for the number.
+//   • The Agent answers only from the project knowledge bank (agent_project_knowledge, sql/247; social_agent_kb
+//     until 247 is applied). What isn't there ⇒ it says the team will clarify and asks for the number.
 //   • The customer sends several messages in a row: we wait a few seconds; if a newer message arrives, its call is the one that replies.
 //   • Meta resends events: external_mid is unique so the message isn't processed twice.
 //   • Errors don't stop the response (200 always after the signature) — they're logged in mkt_event_errors source 'social-agent'.
@@ -316,14 +317,31 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
 
 type ProjectRef = { id: string; name: string };
 
-async function buildSystemPrompt(admin: SupabaseClient, page: Page, thread: Thread, projects: ProjectRef[]): Promise<string> {
-  // The page's knowledge: its projects only. General entries (project_id null) are for a page not restricted to projects (Tilal)
+type KbRow = { project_id: string | null; topic: string; content: string };
+
+// The page's knowledge (sql/247): the project knowledge bank — entries written for the agent (not the internal
+// ones), plus approved payment plans and a unit summary read live from the ERP. Same scope as before: a page
+// restricted to projects gets those projects only; an unrestricted page also gets the general company entries.
+// The function does not exist until 247 is applied, and any error falls back to social_agent_kb (the v6 source),
+// so this version can be deployed before or after the migration.
+export async function loadKnowledge(admin: SupabaseClient, page: Page): Promise<{ rows: KbRow[]; source: "247" | "kb" }> {
+  const { data, error } = await admin.rpc("agent_project_knowledge", {
+    p_project_ids: page.project_ids?.length ? page.project_ids : null,
+  });
+  if (!error && Array.isArray(data)) return { rows: data as KbRow[], source: "247" };
+
+  // General entries (project_id null) are for a page not restricted to projects (Tilal)
   let q = admin.from("social_agent_kb").select("project_id, topic, content").eq("is_active", true);
   q = page.project_ids?.length ? q.in("project_id", page.project_ids) : q;
   const { data: kb } = await q.order("topic");
+  return { rows: (kb ?? []) as KbRow[], source: "kb" };
+}
+
+async function buildSystemPrompt(admin: SupabaseClient, page: Page, thread: Thread, projects: ProjectRef[]): Promise<string> {
+  const { rows: kb, source } = await loadKnowledge(admin, page);
   const name = new Map(projects.map((p) => [p.id, p.name]));
   const groups = new Map<string, string[]>();
-  for (const row of (kb ?? []) as { project_id: string | null; topic: string; content: string }[]) {
+  for (const row of kb) {
     const key = row.project_id ? (name.get(row.project_id) ?? "مشروع") : "عن الشركة";
     if (row.project_id && !name.has(row.project_id)) continue;   // a project outside the page's scope
     groups.set(key, [...(groups.get(key) ?? []), `• ${row.topic}: ${row.content}`]);
@@ -350,7 +368,7 @@ ${thread.user_name ? `اسم الزبون في حسابه: ${thread.user_name}.`
 # حدود لا تتجاوزها
 - لا تذكر أي سعر أو مساحة أو خطة دفع أو موعد تسليم غير مكتوب حرفياً بالمعلومات أدناه. إذا ما موجود: «هذي التفاصيل يوضحها لك المختص» واطلب الرقم.
 - لا تثبّت حجز، ولا تعطي خصم، ولا تتفاوض على السعر.
-- تكلم فقط عن ${projects.length ? projects.map((p) => p.name).join("، ") : "مشاريع الشركة"}. أي موضوع خارج العقار والصفحة اعتذر عنه بلطف.
+${source === "247" ? "- ما عنوانه «(من النظام)» محدّث تلقائياً من بيانات الشركة: إذا تعارض مع معلومة مكتوبة فاعتمد «(من النظام)».\n" : ""}- تكلم فقط عن ${projects.length ? projects.map((p) => p.name).join("، ") : "مشاريع الشركة"}. أي موضوع خارج العقار والصفحة اعتذر عنه بلطف.
 - إذا الزبون طلب يحچي ويه موظف، أو عنده شكوى، أو زعلان، أو سؤاله يحتاج إنسان: استخدم handoff_to_human.
 - لا تقول إنك ذكاء اصطناعي إلا إذا سألك مباشرة؛ إذا سأل جاوب بصدق إنك مساعد آلي للصفحة وإن الموظفين يتابعون.
 - لا تطلب أي معلومات حساسة غير الاسم والرقم.

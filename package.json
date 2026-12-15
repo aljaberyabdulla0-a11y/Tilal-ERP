@@ -12,7 +12,8 @@
     "test:edge": "vitest run --config vitest.edge.config.ts",
     "test:sql237": "node sql/isolated/run-237.mjs",
     "test:sql246": "node sql/isolated/run-246.mjs",
-    "test:sql247": "node sql/isolated/run-247.mjs"
+    "test:sql247": "node sql/isolated/run-247.mjs",
+    "test:dashboard-load": "vitest run --config vitest.dashboard.config.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",

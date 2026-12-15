@@ -2,7 +2,7 @@
 
 > Status: **analysis complete, no change made**. Nothing has changed on Production or in the application code.
 > Evidence: read-only queries (query_logs, plus SELECT on pg_settings, pg_stat_activity and pg_stat_database) and a reading of the code at `b255f49` + the working tree.
-> Related: [CRM_REPORT_PERF_248_MONITORING.md](CRM_REPORT_PERF_248_MONITORING.md) (A7 is still FAIL, and there is a new observation window).
+> Related: the Migration 248 monitoring notes, `CRM_REPORT_PERF_248_MONITORING.md`, are kept with the 248 documents and are not part of this branch (A7 is still FAIL, and there is a new observation window).
 
 ## 1. Incident report: 2026-12-14 15:10–15:16 UTC (18:10–18:16 Baghdad)
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { browserPollerEnv, startVisibilityPoller } from "@/lib/visibility-poller";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -96,11 +97,12 @@ export default function ChatWidget({
       )
       .subscribe();
 
-    const timer = setInterval(reloadRows, 20000);
+    // F4: يتوقّف والصفحة مخفيّة، ونداءٌ واحد عند العودة إن فاتت دورة
+    const stopPoll = startVisibilityPoller(reloadRows, 20000, browserPollerEnv());
 
     return () => {
       supabase.removeChannel(channel);
-      clearInterval(timer);
+      stopPoll();
     };
   }, [supabase, reloadRows, insideChatPage]);
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { browserPollerEnv, startVisibilityPoller } from "@/lib/visibility-poller";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -50,11 +51,11 @@ export default function NotificationBell({
       .subscribe();
 
     // خطة احتياطية إن لم يعمل البثّ اللحظي
-    const timer = setInterval(load, 30000);
+    const stopPoll = startVisibilityPoller(load, 30000, browserPollerEnv()); // F4: متوقّف والصفحة مخفيّة
 
     return () => {
       supabase.removeChannel(channel);
-      clearInterval(timer);
+      stopPoll();
     };
   }, [supabase, load]);
 

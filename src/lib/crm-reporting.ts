@@ -1,5 +1,6 @@
 import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
+import { getProjectsLookup } from "@/lib/projects-lookup";
 import {
   type EngineRow, type MetricDef, type Insight, type Matrix, type Movement, type FunnelStep,
   buildMatrix, changeInsight, compareValues, concentrationInsight, fillBuckets,
@@ -129,7 +130,8 @@ export const getDimLabels = cache(async (): Promise<DimLabels> => {
   const supabase = await createClient();
   const [emp, proj, src, camp, stg, lr] = await Promise.all([
     supabase.from("team_members").select("id, full_name"),
-    supabase.from("projects").select("id, name"),
+    // F3: نفس قراءة خيارات المُرشِّح ومتابعاتي — مرةً واحدة لكل طلب
+    getProjectsLookup().then((r) => ({ data: r.rows })),
     supabase.from("crm_sources").select("id, name"),
     supabase.from("crm_campaigns").select("id, name"),
     supabase.from("crm_stages").select("id, name"),

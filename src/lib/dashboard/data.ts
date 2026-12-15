@@ -6,6 +6,7 @@ import { bucketKeys, type DateRange } from "@/lib/report-dates";
 import { toMoneyOverview, type MoneyOverview, type RawOverview } from "@/lib/money-overview";
 import type { Grain } from "./period";
 import { toViewsInfo, type ViewsInfo } from "./views";
+import { getProjectsLookup } from "@/lib/projects-lookup";
 
 // ============================================================
 // طبقة بيانات اللوحات — نقلٌ لا حساب.
@@ -66,13 +67,166 @@ export async function engineTotals(
   });
 }
 
-// الفترة الحالية والسابقة معاً — بالتوازي
+// ============================================================
+// مجاميع مشتركة داخل تحميلٍ واحد (F2 — 2026-12-15).
+//
+// المؤشّرات وقسم المبيعات كانا يطلبان مجاميع نفس الفترة بنفس المُرشِّحات في
+// استدعاءين (١١ مقياساً + ٤). الآن يُطلب **اتحاد** المقاييس مرةً واحدة (مفتاحٌ
+// أوّليّ واحد في cache())، ثم يُستخرج لكلّ قسمٍ **بالضبط** ما كان طلبه وحده
+// سيُرجعه — بما في ذلك «لا صف» (فتبقى «—» حيث كانت «—»).
+//
+// ⚠️ النطاق طلبٌ واحد لمستخدمٍ واحد (React cache) — لا مشاركة بين المستخدمين
+//    ولا بيانات قديمة. والمفتاح يحمل كل ما يغيّر النتيجة: المقاييس مرتّبةً،
+//    والفترة، والمُرشِّحات بمفاتيح مرتّبة، واليوم (يحدّد current/snapshot).
+//
+// لماذا الاستخراج دقيق (crm_report_query، sql/097، بلا group_by):
+//   • لكلّ مصدر (events | state) استعلامٌ واحد: `group by 1 having bool_or(أيّ شرطٍ
+//     من شروط المقاييس المطلوبة من هذا المصدر)`، ثم full join بين المصدرين،
+//     ثم النسب من بسطها ومقامها. فالصفّ لا يُعاد إلا إن طابق صفٌّ شرطَ مقياسٍ مطلوب.
+//   • القيم: كل مقياسٍ تجميعٌ مستقلّ (filter) على نفس الصفوف — فقيمته في الاتحاد
+//     هي قيمته وحده (٢٤٣ زوجاً على الإنتاج: صفر اختلاف).
+//   • الوجود: يختلف فقط إن طابق الاتحادُ بشرطٍ لا يخصّ القسم. فنعيد حساب
+//     bool_or للقسم من قيم الاتحاد نفسها: «شاهد» لكلّ مقياس (ENGINE_SHAPE) —
+//     عدّادٌ count شرطه يساوي شرط المقياس (فـ >0 ⟺ bool_or)، أو avg شرطه يتضمّن
+//     «القيمة ليست null» (فـ non-null ⟺ bool_or). وجزء مصدرٍ غائبٍ في الاتحاد
+//     تغيب مفاتيحه كلها (لا صفّ منه) فهو غائبٌ للقسم أيضاً.
+//   • مقياسٌ بلا شاهد (WEIGHTED_PIPELINE: sum يُرجع 0 بلا صفوف) لا يُشارَك إلا إن كانت
+//     مقاييس مصدره في القسم هي نفسها في الاتحاد (نفس bool_or حرفياً). وإلا — أو لمقياسٍ
+//     غير معروف هنا — يُطلب القسم وحده كما كان (canShare). لا تخمين.
+//   الشروط منسوخة من crm_metrics على الإنتاج (2026-12-15). تغييرها في هجرةٍ يوجب
+//   تحديث ENGINE_SHAPE — يكشفه sql/f2_dashboard_totals_equivalence_prod_readonly.sql.
+// ============================================================
+
+// المقاييس التي يعرضها قسم المبيعات مجاميعَ للفترة
+export const SALES_TOTAL_METRICS = ["SALES_COMPLETED", "WON_DEALS", "AVG_DEAL_VALUE", "RESERVATIONS"];
+
+export function metricsUnion(...lists: string[][]): string[] {
+  return Array.from(new Set(lists.flat())).sort();
+}
+
+type Part = "events" | "state";
+type Shape =
+  | { part: Part; witness: "count" }        // count(*) filter (where p): >0 ⟺ bool_or(p)
+  | { part: Part; witness: "nonnull" }      // avg(col) filter (where p ∧ col is not null): non-null ⟺ bool_or(p)
+  | { part: Part; witness: string[] }       // شرطه = اتّحاد شروط هذه العدّادات حرفياً
+  | { part: Part; witness: null }           // لا شاهد: يُشارَك فقط بنفس مجموعة المصدر
+  | { ratio: [numerator: string, denominator: string] };
+
+// بصمة تعريفات crm_metrics لهذه المقاييس (code|source|agg|predicate|numerator|denominator|is_active،
+// مرتّبةً بالرمز) كما تحسبها sql/f2b_… — إن اختلفت على الإنتاج فـ ENGINE_SHAPE يحتاج مراجعة.
+export const ENGINE_SHAPE_DEFS_MD5 = "12b960d10728e3e3682f2deccec56b21";
+
+// crm_metrics (الإنتاج، 2026-12-15) — المصدر والتجميع والشرط:
+export const ENGINE_SHAPE: Record<string, Shape> = {
+  WON_DEALS:             { part: "events", witness: "count" },   // stage_change ∧ won
+  RESERVATIONS:          { part: "events", witness: "count" },   // reservation
+  SALES_COMPLETED:       { part: "events", witness: "count" },   // sale_completed
+  NEW_LEADS:             { part: "events", witness: "count" },   // lead_created
+  TOTAL_ACTIVITIES:      { part: "events", witness: "count" },   // activity ∧ counts_as_contact
+  COMMERCIAL_LOST_DEALS: { part: "events", witness: "count" },   // stage_change ∧ lost ∧ commercial
+  CLOSED_COMMERCIAL:     { part: "events", witness: "count" },   // stage_change ∧ (won ∨ lost∧commercial)
+  AVG_DEAL_VALUE:        { part: "events", witness: "nonnull" }, // avg:value — stage_change ∧ won ∧ value is not null
+  REVENUE:               { part: "events", witness: ["WON_DEALS"] }, // sum:value — نفس شرط WON_DEALS
+  AVG_SALES_CYCLE:       { part: "events", witness: ["WON_DEALS"] }, // avg:cycle_days — نفس شرط WON_DEALS
+  WIN_RATE_COMMERCIAL:   { ratio: ["WON_DEALS", "CLOSED_COMMERCIAL"] },
+  OPEN_LEADS:            { part: "state", witness: "count" },    // is_primary ∧ lead_open
+  OVERDUE:               { part: "state", witness: "count" },    // is_overdue
+  SLA_BREACH_OPEN:       { part: "state", witness: "count" },    // is_primary ∧ sla_breach_open
+  WEIGHTED_PIPELINE:     { part: "state", witness: null },       // sum:weighted_value — 0 بلا صفوف
+};
+
+// ما يحسبه المحرّك فعلاً لطلبٍ ما (sql/097: needed = المطلوب + بسط النسب ومقامها)
+function engineNeeded(metrics: string[]): { plain: string[]; ratios: string[] } | null {
+  const plain = new Set<string>(), ratios: string[] = [];
+  for (const m of metrics) {
+    const s = ENGINE_SHAPE[m];
+    if (!s) return null;
+    if ("ratio" in s) { ratios.push(m); s.ratio.forEach((d) => plain.add(d)); }
+    else plain.add(m);
+  }
+  return { plain: Array.from(plain), ratios };
+}
+
+const partOf = (m: string) => (ENGINE_SHAPE[m] as { part: Part }).part;
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+
+/** هل يُستخرج طلب `own` من طلب `union` بلا أيّ فرق؟ (قرارٌ ثابت قبل الطلب) */
+export function canShare(own: string[], union: string[]): boolean {
+  const o = engineNeeded(own), u = engineNeeded(union);
+  if (!o || !u || !own.every((m) => union.includes(m))) return false;
+  for (const part of ["events", "state"] as Part[]) {
+    const op = o.plain.filter((m) => partOf(m) === part), up = u.plain.filter((m) => partOf(m) === part);
+    if (!op.length || sameSet(op, up)) continue;
+    for (const m of op) {
+      const w = (ENGINE_SHAPE[m] as { witness: unknown }).witness;
+      if (w === null) return false;
+      if (Array.isArray(w) && !w.every((x) => up.includes(x) && (ENGINE_SHAPE[x] as { witness: unknown }).witness === "count")) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * ما كان crm_report_query(own) سيُرجعه (rows[0]?.metrics ?? {}) — من نتيجة
+ * crm_report_query(union) لنفس الفترة والمُرشِّحات. يُستدعى فقط إن canShare.
+ */
+export function projectTotals(own: string[], union: string[], u: Totals): Totals {
+  const o = engineNeeded(own)!, un = engineNeeded(union)!;
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(u, k);
+  const present: Record<Part, boolean> = { events: false, state: false };
+  for (const part of ["events", "state"] as Part[]) {
+    const op = o.plain.filter((m) => partOf(m) === part), up = un.plain.filter((m) => partOf(m) === part);
+    if (!op.length || !has(up[0])) continue;           // لا مقياس منه للقسم، أو لا صفّ منه في الاتحاد
+    if (sameSet(op, up)) { present[part] = true; continue; } // نفس bool_or حرفياً
+    present[part] = op.some((m) => {
+      const w = (ENGINE_SHAPE[m] as { witness: "count" | "nonnull" | string[] }).witness;
+      if (w === "count") return Number(u[m] ?? 0) > 0;
+      if (w === "nonnull") return u[m] !== null && u[m] !== undefined;
+      return w.some((x) => Number(u[x] ?? 0) > 0);
+    });
+  }
+  if (!present.events && !present.state) return {};     // المحرّك وحده: لا صفّ
+  const out: Totals = {};
+  for (const m of o.plain) if (present[partOf(m)]) out[m] = u[m] ?? null;
+  // النسبة: مقامها وبسطها من events — إن غاب جزؤها وحده كان المقام null فالنسبة null
+  for (const r of o.ratios) out[r] = present.events ? u[r] ?? null : null;
+  return out;
+}
+
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${stableJson(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
+const totalsOnce = cache((metricsKey: string, from: string, to: string, filtersKey: string, today: string) =>
+  engineTotals(metricsKey.split(","), { from, to }, JSON.parse(filtersKey) as Record<string, unknown>, today)
+);
+
+// مجاميع الفترة لمقاييس `own` كما لو طُلبت وحدها — من طلب الاتحاد (own ∪ shareWith)
+// المشترك مع أيّ قسمٍ في نفس التحميل يطلب نفس الاتحاد. إن تعذّر الاستخراج الدقيق
+// (canShare) تُطلب وحدها كما كانت.
+export async function engineTotalsShared(
+  own: string[], shareWith: string[], range: DateRange, filters: Record<string, unknown>, today: string
+): Promise<Result<Totals>> {
+  const union = metricsUnion(own, shareWith);
+  if (!shareWith.length || !canShare(own, union)) return engineTotals(own, range, filters, today);
+  const r = await totalsOnce(union.join(","), range.from, range.to, stableJson(filters), today);
+  return r.ok ? ok(projectTotals(own, union, r.data)) : r;
+}
+
+// الفترة الحالية والسابقة معاً — بالتوازي.
+// shareCurrentWith: مقاييس يطلبها قسمٌ آخر لنفس الفترة الحالية، فيُطلب الاتحاد مرةً
+// واحدة ويُستخرج لكلٍّ ما كان سيراه وحده (F2). الفترة السابقة لا يطلبها غير المؤشّرات.
 export async function engineCompare(
   metrics: string[], range: DateRange, previous: DateRange | null,
-  filters: Record<string, unknown>, today: string
+  filters: Record<string, unknown>, today: string, shareCurrentWith: string[] = []
 ): Promise<Result<{ cur: Totals; prev: Totals | null }>> {
   const [cur, prev] = await Promise.all([
-    engineTotals(metrics, range, filters, today),
+    engineTotalsShared(metrics, shareCurrentWith, range, filters, today),
     previous ? engineTotals(metrics, previous, filters, today) : Promise.resolve(null),
   ]);
   if (!cur.ok) return cur;
@@ -214,11 +368,8 @@ export async function getDashboardPeople(): Promise<Result<PersonRow[]>> {
 
 export type Option = { id: string; name: string };
 
-export const getProjectOptions = cache(async (): Promise<Option[]> => {
-  const supabase = await createClient();
-  const { data } = await supabase.from("projects").select("id, name").order("name");
-  return (data ?? []) as Option[];
-});
+// F3: نفس قراءة getDimLabels ومتابعاتي (projects-lookup) — مرةً واحدة لكل طلب
+export const getProjectOptions = cache(async (): Promise<Option[]> => (await getProjectsLookup()).rows);
 
 export const getSourceOptions = cache(async (): Promise<Option[]> => {
   const supabase = await createClient();

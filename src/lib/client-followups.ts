@@ -1,5 +1,6 @@
 import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
+import { getProjectsLookup } from "@/lib/projects-lookup";
 import { Client, isClosedStage } from "@/lib/types";
 import { baghdadDate } from "@/lib/time";
 
@@ -117,7 +118,8 @@ export const getMyFollowUps = cache(async (): Promise<FollowUpsResult> => {
       .order("follow_up_date", { ascending: true })
       .limit(500),
     supabase.from("team_members").select("id, full_name, project_id"),
-    supabase.from("projects").select("id, name"),
+    // F3: نفس قراءة خيارات المُرشِّح وأسماء الأبعاد — مرةً واحدة لكل طلب
+    getProjectsLookup().then((r) => ({ data: r.rows })),
   ]);
 
   if (error)

@@ -8,7 +8,7 @@ import { Slot } from "@/components/dashboard/slot";
 import { GridSkeleton, KpiSkeleton, SectionSkeleton } from "@/components/dashboard/skeleton";
 import TodayTasks from "@/components/today-tasks";
 import ClientFollowUps from "@/components/client-followups";
-import ExecutiveKpis from "../_sections/kpis";
+import ExecutiveKpis, { EXEC_METRICS } from "../_sections/kpis";
 import AttentionSection, { ATTENTION_BY_ROLE } from "../_sections/attention";
 import SalesSection from "../_sections/sales";
 import FinanceSection from "../_sections/finance";
@@ -60,7 +60,7 @@ export default async function ExecutiveDashboard({ searchParams }: { searchParam
 
       <Slot fallback={<><KpiSkeleton size="lg" /><KpiSkeleton /></>}><ExecutiveKpis f={f} finance /></Slot>
       <Slot fallback={null}><AttentionSection projectId={f.project} include={ATTENTION_BY_ROLE.admin} /></Slot>
-      <Slot fallback={<GridSkeleton cols={2} height="h-80" />}><SalesSection f={f} /></Slot>
+      <Slot fallback={<GridSkeleton cols={2} height="h-80" />}><SalesSection f={f} shareTotalsWith={EXEC_METRICS} /></Slot>
       <Slot fallback={<GridSkeleton cols={2} height="h-72" />}><FinanceSection today={f.today} /></Slot>
       <Slot fallback={<SectionSkeleton height="h-80" />}><CrmSection f={f} /></Slot>
       <Slot fallback={<GridSkeleton cols={3} height="h-56" />}><ProjectsSection f={f} /></Slot>

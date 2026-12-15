@@ -2,7 +2,7 @@ import Link from "next/link";
 import { getI18n } from "@/lib/i18n/server";
 import { tValue } from "@/lib/i18n/values";
 import { getFunnel, getVelocity } from "@/lib/crm";
-import { engineSeries, engineTotals } from "@/lib/dashboard/data";
+import { SALES_TOTAL_METRICS, engineSeries, engineTotalsShared } from "@/lib/dashboard/data";
 import { dashQuery, drillHref, engineFilters, reportHref, toSearch, type DashFilters, type Grain } from "@/lib/dashboard/period";
 import { fmtBucket } from "@/lib/dashboard/format";
 import { num } from "@/lib/dashboard/kpi";
@@ -21,7 +21,11 @@ import { ErrorState } from "@/components/dashboard/states";
 //   • سرعة البيع من crm_sales_velocity.
 // ============================================================
 
-export default async function SalesSection({ f, path = "/dashboard" }: { f: DashFilters; path?: string }) {
+// shareTotalsWith: مقاييس مؤشّرات اللوحة لنفس الفترة — يُطلب الاتحاد مرةً واحدة
+// مشتركةً مع المؤشّرات في هذا التحميل (F2). بدونها يُطلب قسم المبيعات وحده.
+export default async function SalesSection({
+  f, path = "/dashboard", shareTotalsWith = [],
+}: { f: DashFilters; path?: string; shareTotalsWith?: string[] }) {
   const { locale, t } = getI18n();
   const s = t.dash.sections;
   const k = t.dash.kpi;
@@ -30,7 +34,7 @@ export default async function SalesSection({ f, path = "/dashboard" }: { f: Dash
   const [series, prevSeries, totals, funnel, velocity] = await Promise.all([
     engineSeries(["REVENUE"], f.range, filters, f.grain, f.today, f.weekStartDow),
     f.previous ? engineSeries(["REVENUE"], f.previous, filters, f.grain, f.today, f.weekStartDow) : Promise.resolve(null),
-    engineTotals(["SALES_COMPLETED", "WON_DEALS", "AVG_DEAL_VALUE", "RESERVATIONS"], f.range, filters, f.today),
+    engineTotalsShared(SALES_TOTAL_METRICS, shareTotalsWith, f.range, filters, f.today),
     getFunnel({ from: f.range.from, to: f.range.to, projectId: f.project, sourceId: f.source }),
     getVelocity({ from: f.range.from, to: f.range.to }),
   ]);

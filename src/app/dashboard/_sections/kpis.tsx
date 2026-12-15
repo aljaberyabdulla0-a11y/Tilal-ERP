@@ -1,5 +1,5 @@
 import { getI18n } from "@/lib/i18n/server";
-import { engineCompare, getPeriodPnl, getUnits, type Totals } from "@/lib/dashboard/data";
+import { SALES_TOTAL_METRICS, engineCompare, getPeriodPnl, getUnits, type Totals } from "@/lib/dashboard/data";
 import { drillHref, engineFilters, rangeHref, type DashFilters } from "@/lib/dashboard/period";
 import { fill, fmtNumber } from "@/lib/dashboard/format";
 import { makeKpi, num, type Kpi } from "@/lib/dashboard/kpi";
@@ -34,7 +34,8 @@ export default async function ExecutiveKpis({ f, finance }: { f: DashFilters; fi
   const filters = engineFilters(f);
 
   const [eng, pnl, pnlPrev, units] = await Promise.all([
-    engineCompare(EXEC_METRICS, f.range, f.previous, filters, f.today),
+    // F2: مجاميع الفترة الحالية تُطلب مع مقاييس قسم المبيعات في استدعاءٍ واحد
+    engineCompare(EXEC_METRICS, f.range, f.previous, filters, f.today, SALES_TOTAL_METRICS),
     finance ? getPeriodPnl(f.range) : Promise.resolve(null),
     finance && f.previous ? getPeriodPnl(f.previous) : Promise.resolve(null),
     getUnits(f.project),

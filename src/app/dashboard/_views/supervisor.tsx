@@ -1,7 +1,7 @@
 import { getI18n } from "@/lib/i18n/server";
 import { getMyEmployee } from "@/lib/hr";
 import { getOwnerLoad, getTeamPerformance } from "@/lib/crm";
-import { engineCompare, getProjectOptions, getSourceOptions } from "@/lib/dashboard/data";
+import { SALES_TOTAL_METRICS, engineCompare, getProjectOptions, getSourceOptions } from "@/lib/dashboard/data";
 import { drillHref, engineFilters, reportHref, type DashFilters, type RawParams } from "@/lib/dashboard/period";
 import { fill } from "@/lib/dashboard/format";
 import { makeKpi, num, type Kpi } from "@/lib/dashboard/kpi";
@@ -36,7 +36,8 @@ const TEAM_METRICS = ["REVENUE", "WON_DEALS", "NEW_LEADS", "WIN_RATE_COMMERCIAL"
 async function SupervisorKpis({ f }: { f: DashFilters }) {
   const { t } = getI18n();
   const k = t.dash.kpi;
-  const eng = await engineCompare(TEAM_METRICS, f.range, f.previous, engineFilters(f), f.today);
+  // F2: مجاميع الفترة الحالية مشتركة مع قسم المبيعات (استدعاءٌ واحد)
+  const eng = await engineCompare(TEAM_METRICS, f.range, f.previous, engineFilters(f), f.today, SALES_TOTAL_METRICS);
   if (!eng.ok) return <ErrorState detail={eng.error} />;
   const { cur, prev } = eng.data;
   const c = (m: string) => num(cur[m]);
@@ -167,7 +168,7 @@ export default async function SupervisorDashboard({ searchParams }: { searchPara
       <Slot fallback={<><KpiSkeleton size="lg" /><KpiSkeleton size="sm" /></>}><SupervisorKpis f={f} /></Slot>
       <Slot fallback={null}><AttentionSection projectId={f.project} include={ATTENTION_BY_ROLE.supervisor} /></Slot>
       <Slot fallback={<SectionSkeleton height="h-96" />}><TeamSection f={f} /></Slot>
-      <Slot fallback={<GridSkeleton cols={2} height="h-80" />}><SalesSection f={f} /></Slot>
+      <Slot fallback={<GridSkeleton cols={2} height="h-80" />}><SalesSection f={f} shareTotalsWith={TEAM_METRICS} /></Slot>
       <Slot fallback={<SectionSkeleton height="h-72" />}><CrmSection f={f} showOwners={false} /></Slot>
       <section aria-label={t.dash.sections.myWork} className="grid gap-4 lg:grid-cols-5">
         <div className="space-y-4 lg:col-span-2">

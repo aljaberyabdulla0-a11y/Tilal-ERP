@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { getUserRole } from "@/lib/auth";
 import { getI18n } from "@/lib/i18n/server";
 import { getMyViews } from "@/lib/dashboard/data";
+import { DASHBOARD_DB_CONCURRENCY, limitDbConcurrency } from "@/lib/request-limit";
 import { fill } from "@/lib/dashboard/format";
 import { PORTAL_VIEWS, pickView, type DashView } from "@/lib/dashboard/views";
 import type { RawParams } from "@/lib/dashboard/period";
@@ -53,6 +54,9 @@ function renderView(view: DashView, searchParams: RawParams) {
 }
 
 export default async function DashboardPage({ searchParams }: { searchParams: RawParams }) {
+  // F1: ≤ ٤ طلبات قاعدة متزامنة لهذا التحميل (lib/request-limit). قبل أيّ طلبٍ
+  // من الصفحة، فتصطفّ أقسامها في طابورٍ واحد — رأسها أولاً — بدل ~٤٧ طلباً معاً.
+  limitDbConcurrency(DASHBOARD_DB_CONCURRENCY);
   const role = await getUserRole();
   const info = await getMyViews(role);
   const current = pickView(info, one(searchParams.view));

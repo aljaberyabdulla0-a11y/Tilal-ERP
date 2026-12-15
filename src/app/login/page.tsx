@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import Logo from "@/components/logo";
 import LanguageSwitcher from "@/components/language-switcher";
@@ -11,7 +10,6 @@ import { loginToEmail } from "@/lib/types";
 
 // شاشة تسجيل الدخول — تصميم فاخر (Emerald Executive)
 export default function LoginPage() {
-  const router = useRouter();
   const supabase = createClient();
   const { t } = useI18n();
 
@@ -46,8 +44,15 @@ export default function LoginPage() {
       return;
     }
 
-    router.push("/dashboard");
-    router.refresh();
+    // تحميلٌ كامل بدل router.push + router.refresh: الزوج كان يطلب /dashboard مرتين معاً
+    // (عرضان على الخادم). التحميل الكامل:
+    //   • عرضٌ واحد على الخادم؛
+    //   • يصل بكوكيز الجلسة الجديدة — signInWithPassword لا يعود إلا بعد كتابتها
+    //     (await _saveSession → setAll → document.cookie)؛
+    //   • يُسقط كل حالة العميل (Router Cache ضمناً)، فلا تظهر لوحة مستخدمٍ سابق بعد خروجٍ
+    //     ودخولٍ في نفس التبويب. و/dashboard ديناميكية (no-store) فلا يخزّنها المتصفح.
+    // نفس نمط components/auth-hash-handler.tsx.
+    window.location.replace("/dashboard");
   }
 
   const inputWrap =

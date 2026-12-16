@@ -4,6 +4,7 @@
 //   1) بنية الإنتاج + 237 + 246 + 249 + 250 + 251، ثم 252 ⇒ 252b ⇒ ROLLBACK_OK، واختبارات ما قبلها ما زالت تنجح
 //   2) ما تغيّر من القائم: دالّتا الوضع وحدهما
 //   3) إعادة 252 (بنهايات CRLF)، ثم 252r مرّتين = ما قبلها، ثم 252 من جديد
+//   3ب) ما تعيده ai_agent_set_state في كل وضع = agent_state_252.json، وهو ما يختبر به actions.test.ts الواجهة
 //   4) 252r ووكيلٌ يعمل بموافقة ⇒ يتوقّف، ولا يبدأ الإرسال
 //   5) الفحص المسبق يرفض دالّة معدَّلة يدوياً، بلا أثر
 // ============================================================
@@ -76,6 +77,26 @@ same("بعد 252r = قبل 252", before, await schema());
 verdict("252r ثانيةً", await db.exec(R252));
 await db.exec(M252);
 await passes("252 بعد التراجع ⇒ 252b", T252);
+
+// الواجهة تقرّر «نجح التشغيل» من هذا الصفّ. يُقارن هنا بما تعيده الدالّة فعلاً، لا بما يُظنّ
+const u = "00000000-0000-4000-8000-000000000252";
+await db.exec(`begin; insert into auth.users (id) values ('${u}'); insert into public.profiles (id, email, role, role_code) values ('${u}', 'state@252.test', 'admin', 'admin');
+  insert into public.employees (id, user_id, full_name, employee_code, status) values (gen_random_uuid(), '${u}', 'مدير الحالة', 'T252-S', 'active');
+  select set_config('request.jwt.claims', '{"sub":"${u}","role":"authenticated"}', true); set local role authenticated;`);
+const states = [];
+const agent = (await db.query("select id from public.ai_agents where code = 'social-main'")).rows[0].id;
+for (const mode of ["autonomous", "supervised", "manual"]) {
+  await db.query("select public.ai_agent_set_mode($1, $2)", [agent, mode]);
+  // كل حالة مرّتين: التغيير، ثم الطلب نفسه ثانيةً (مسار «لا تغيير» في الدالّة)
+  for (const asked of ["running", "running", "stopped", "stopped"]) {
+    const v = (await db.query("select public.ai_agent_set_state($1, $2) v", [agent, asked])).rows[0].v;
+    states.push({ asked, status: v.status, mode: v.mode, runtime_enabled: v.runtime_enabled });
+  }
+}
+await db.exec("rollback");
+const want = JSON.parse(readFileSync(path.resolve(sqlDir, "isolated/agent_state_252.json"), "utf8"));
+if (JSON.stringify(states) !== JSON.stringify(want)) die(`ai_agent_set_state تغيّر ما تعيده:\n${states.map((s) => JSON.stringify(s)).join(",\n")}`);
+ok(`ai_agent_set_state تعيد ما تختبر به الواجهة: ${states.length} حالة`);
 
 await db.exec("create or replace function public.ai_apply_runtime(p_agent uuid) returns boolean language plpgsql security definer set search_path = public as $$ begin return false; end $$;");
 const tampered = await schema();

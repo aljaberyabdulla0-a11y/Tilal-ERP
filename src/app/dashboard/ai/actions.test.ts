@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import AGENT_STATES from "../../../../sql/isolated/agent_state_252.json";
 
 // ============================================================
 // إجراءات مركز الذكاء بقاعدةٍ وهمية في الذاكرة: لا شبكة ولا Supabase.
@@ -75,8 +76,8 @@ const network = vi.fn(() => { throw new Error("نداء خارجي ممنوع");
 
 // كل إجراء: نداؤه، والدالّة والمعلمات المتوقّعة حرفياً، وصفّ النجاح كما تعيده القاعدة
 const ACTIONS = [
-  { name: "تشغيل", run: () => setAgentState(A, "running"), fn: "ai_agent_set_state", args: { p_agent: A, p_status: "running" }, row: { status: "running", runtime_enabled: true } },
-  { name: "إيقاف", run: () => setAgentState(A, "stopped"), fn: "ai_agent_set_state", args: { p_agent: A, p_status: "stopped" }, row: { status: "stopped", runtime_enabled: false } },
+  { name: "تشغيل", run: () => setAgentState(A, "running"), fn: "ai_agent_set_state", args: { p_agent: A, p_status: "running" }, row: { status: "running", mode: "autonomous", runtime_enabled: true } },
+  { name: "إيقاف", run: () => setAgentState(A, "stopped"), fn: "ai_agent_set_state", args: { p_agent: A, p_status: "stopped" }, row: { status: "stopped", mode: "autonomous", runtime_enabled: false } },
   { name: "استلام", run: () => takeOverThread(T), fn: "ai_thread_takeover", args: { p_thread: T }, row: { status: "human", user_ref: "SECRET-PSID" } },
   { name: "إرجاع", run: () => releaseThread(T), fn: "ai_thread_release", args: { p_thread: T }, row: { status: "bot", user_ref: "SECRET-PSID" } },
   { name: "إسناد", run: () => assignThread(T, E), fn: "ai_thread_assign", args: { p_thread: T, p_employee: E }, row: { status: "bot", assigned_employee_id: E, user_ref: "SECRET-PSID" } },
@@ -242,12 +243,25 @@ describe("مدخلات لا تأتي من الواجهة", () => {
 });
 
 describe("النتيجة لا تُدّعى", () => {
-  it("التشغيل لم يصل المفتاح الفعلي (الوضع يدوي)", async () => {
-    world.reply = { data: { status: "running", runtime_enabled: false }, error: null };
-    expect(await setAgentState(A, "running")).toEqual({ ok: false, error: "not_applied" });
+  // الصفوف مأخوذة من الدالّة نفسها: npm run test:sql252 يفشل إن اختلف ما تعيده عن هذا الملفّ
+  it.each(AGENT_STATES)("ما تعيده القاعدة فعلاً: $asked والوضع $mode", async ({ asked, ...row }) => {
+    world.reply = { data: row, error: null };
+    const works = asked === "stopped" || row.mode !== "manual";
+    expect(await setAgentState(A, asked as "running" | "stopped")).toEqual(works ? { ok: true } : { ok: false, error: "not_applied" });
+  });
+  it("التشغيل بموافقة موظف نجاحٌ ومفتاح الإرسال التلقائي مطفأ", async () => {
+    expect(AGENT_STATES).toContainEqual({ asked: "running", status: "running", mode: "supervised", runtime_enabled: false });
+    world.reply = { data: { status: "running", mode: "supervised", runtime_enabled: false }, error: null };
+    expect(await setAgentState(A, "running")).toEqual({ ok: true });
+  });
+  it("التشغيل لم يصل المفتاح الفعلي، أو وصل ما لا يوافق الوضع", async () => {
+    for (const [mode, runtime_enabled] of [["autonomous", false], ["supervised", true], ["manual", true], [undefined, true], [undefined, false]]) {
+      world.reply = { data: { status: "running", mode, runtime_enabled }, error: null };
+      expect(await setAgentState(A, "running"), `${mode}/${runtime_enabled}`).toEqual({ ok: false, error: "not_applied" });
+    }
   });
   it("الإيقاف والمفتاح ما زال يعمل", async () => {
-    world.reply = { data: { status: "stopped", runtime_enabled: true }, error: null };
+    world.reply = { data: { status: "stopped", mode: "autonomous", runtime_enabled: true }, error: null };
     expect(await setAgentState(A, "stopped")).toEqual({ ok: false, error: "not_applied" });
   });
   it("تعليماتٌ عدّلها غيرك: تُرفض، والصفحة تُحدَّث ليظهر نصّه", async () => {

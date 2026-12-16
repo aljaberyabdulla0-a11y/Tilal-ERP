@@ -47,8 +47,11 @@ export async function setAgentState(agentId: string, status: "running" | "stoppe
   if (!(await canSwitchAgent())) return no("forbidden");
   const supabase = await createClient();
   const reply = await supabase.rpc("ai_agent_set_state", { p_agent: agentId, p_status: status });
-  // النجاح هو المفتاح الذي يقرؤه الوكيل، لا حالة السجلّ وحدها
-  return finish(reply, (r) => r.status === status && r.runtime_enabled === (status === "running"));
+  // النجاح هو المفتاح الذي يقرؤه الوكيل، لا حالة السجلّ وحدها. وruntime_enabled مفتاح الإرسال
+  // التلقائي: يبقى مطفأً في وضع الموافقة والوكيل يعمل. أمّا «يدوي» فلا يعمل فيه شيء ولو شُغّل.
+  return finish(reply, (r) => r.status === status && (status === "stopped"
+    ? r.runtime_enabled === false
+    : r.runtime_enabled === (r.mode === "autonomous") && (r.mode === "autonomous" || r.mode === "supervised")));
 }
 
 export async function setAgentMode(agentId: string, mode: "autonomous" | "supervised"): Promise<ActionResult> {

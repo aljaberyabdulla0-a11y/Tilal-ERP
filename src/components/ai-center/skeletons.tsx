@@ -98,6 +98,7 @@ export function ChipsSkeleton() {
   );
 }
 
-// شبكتا الصندوق — هنا لا في الصفحة، فلا يفترق الهيكل عن المحتوى
-export const INBOX_GRID = "grid items-start gap-4 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]";
-export const PANE_GRID = "grid min-w-0 items-start gap-4 2xl:grid-cols-[minmax(0,1fr)_280px]";
+// شبكتا الصندوق — هنا لا في الصفحة، فلا يفترق الهيكل عن المحتوى.
+// minmax(0,1fr): مقطع رسالةٍ طويل يُقتطع ولا يوسّع الشاشة
+export const INBOX_GRID = "grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]";
+export const PANE_GRID = "grid min-w-0 grid-cols-[minmax(0,1fr)] items-start gap-4 2xl:grid-cols-[minmax(0,1fr)_280px]";

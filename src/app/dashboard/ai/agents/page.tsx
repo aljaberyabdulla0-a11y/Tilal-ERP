@@ -5,8 +5,8 @@ import { ErrorState } from "@/components/dashboard/states";
 import { AgentStateTag, AiPageHead, ComingSoon, Icon, When, listSep } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
-import { pageIssues, pageReplying, parseSettings, threadsPerPage, type AgentState, type PageRow } from "@/lib/ai-center";
-import { SUMMARY_LIMIT, getPages, getProjectNames, getRecentThreads, getSettings } from "@/lib/ai-center-server";
+import { lastAgentReplyAt, pageIssues, pageReplying, parseSettings, threadsPerPage, type AgentState, type PageRow } from "@/lib/ai-center";
+import { SUMMARY_LIMIT, getEmployeeNames, getPages, getProjectNames, getRecentThreads, getSettings } from "@/lib/ai-center-server";
 
 // حالة الوكيل والصفحات المعرّفة — كما هي في القاعدة الآن. لا تعديل من هنا.
 export default async function AiAgentsPage() {
@@ -15,8 +15,12 @@ export default async function AiAgentsPage() {
   const a = x.agent;
   const now = new Date();
   const [settings, pages, threads] = await Promise.all([getSettings(), getPages(), getRecentThreads()]);
-  const projects = await getProjectNames(pages.data.flatMap((p) => [...(p.project_ids ?? []), p.default_project_id]));
   const config = parseSettings(settings.data);
+  const [projects, employees] = await Promise.all([
+    getProjectNames(pages.data.flatMap((p) => [...(p.project_ids ?? []), p.default_project_id])),
+    getEmployeeNames([config.handoffEmployeeId, ...pages.data.map((p) => p.assign_to)]),
+  ]);
+  const lastReply = lastAgentReplyAt(threads.data);
   const perPage = threadsPerPage(threads.data);
   const c = a.controlItems;
   const [heading, hint] = {
@@ -25,7 +29,7 @@ export default async function AiAgentsPage() {
 
   return (
     <>
-      <AiPageHead title={a.title} sub={a.sub} />
+      <AiPageHead title={a.title} sub={a.sub} locale={locale} />
 
       <DashboardSection id="agent" title={a.name}>
         {settings.error ? <ErrorState detail={settings.error} /> : (
@@ -41,8 +45,8 @@ export default async function AiAgentsPage() {
               <dl className="mt-4 grid gap-4 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-4">
                 <Fact label={a.model}>{config.model ? <bdi dir="ltr">{config.model}</bdi> : a.notSet}</Fact>
                 <Fact label={a.history}>{config.maxHistory === null ? a.notSet : fmtNumber(config.maxHistory, locale)}</Fact>
-                <Fact label={a.handoffEmployee}>{config.hasHandoffEmployee ? a.set : a.notSet}</Fact>
-                <Fact label={a.updated}><When iso={config.updatedAt} locale={locale} now={now} /></Fact>
+                <Fact label={a.handoffEmployee}>{config.handoffEmployeeId ? <bdi>{employees.get(config.handoffEmployeeId) ?? a.nameHidden}</bdi> : a.notSet}</Fact>
+                <Fact label={a.lastReply}>{threads.error ? "—" : lastReply ? <When iso={lastReply} locale={locale} now={now} /> : a.noReplyYet}</Fact>
               </dl>
             )}
             <ComingSoon className="mt-5 border-t border-line pt-4" label={a.controls} locale={locale} items={[
@@ -59,7 +63,7 @@ export default async function AiAgentsPage() {
         ) : (
           <div className="grid gap-4 xl:grid-cols-2">
             {pages.data.map((p) => (
-              <PageCard key={p.page_id} p={p} state={settings.error ? "unknown" : config.state} projects={projects}
+              <PageCard key={p.page_id} p={p} state={settings.error ? "unknown" : config.state} projects={projects} employees={employees}
                 conversations={threads.error ? null : perPage.get(p.page_id)?.total ?? 0} locale={locale} />
             ))}
           </div>
@@ -81,8 +85,8 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-function PageCard({ p, state, projects, conversations, locale }: {
-  p: PageRow; state: AgentState; projects: Map<string, string>; conversations: number | null; locale: Locale;
+function PageCard({ p, state, projects, employees, conversations, locale }: {
+  p: PageRow; state: AgentState; projects: Map<string, string>; employees: Map<string, string>; conversations: number | null; locale: Locale;
 }) {
   const x = aiText(locale);
   const a = x.agent;
@@ -108,8 +112,11 @@ function PageCard({ p, state, projects, conversations, locale }: {
         <Fact label={a.channels}>{[x.platform.messenger, ...(p.ig_account_id ? [x.platform.instagram] : [])].join(sep)}</Fact>
         <Fact label={a.conversations}>{conversations === null ? "—" : fmtNumber(conversations, locale)}</Fact>
         <Fact label={a.projects}>{projectText}</Fact>
-        <Fact label={a.defaultProject}>{p.default_project_id ? projects.get(p.default_project_id) ?? fill(a.hiddenProjects, { n: 1 }) : a.notSet}</Fact>
-        <Fact label={a.routing}>{p.assign_to ? a.routingEmployee : a.routingRules}</Fact>
+        <Fact label={a.defaultProject}>{p.default_project_id ? projects.get(p.default_project_id) ?? fill(a.hiddenProjects, { n: 1 }) : a.notSet}
+          {/* مشروع واحد للصفحة = مشروع الليد تلقائياً، كما تفعل الدالّة */}
+          {!p.default_project_id && ids.length !== 1 && <span className="mt-0.5 block text-xs font-normal text-ink-muted">{a.defaultProjectHint}</span>}
+        </Fact>
+        <Fact label={a.routing}>{p.assign_to ? <bdi>{employees.get(p.assign_to) ?? a.nameHidden}</bdi> : a.routingRules}</Fact>
       </dl>
       {p.persona && (
         <details className="mt-4 border-t border-line pt-3">

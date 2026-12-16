@@ -7,8 +7,10 @@
 //
 // ⚠️ حدود البيانات التي تُراعى هنا ولا تُخفى في الواجهة:
 //   • الوكيل يحفظ ردّ الموظف برسالة model = 'human' — إن أبلغنا Meta به.
-//     فـ«لا ردّ مسجَّل» لا تعني أن الموظف لم يردّ. لذلك يُحسب انتظار الردّ
-//     لمحادثات الوكيل (status = bot) وحدها.
+//     فالواجهة تقول «بلا ردّ مسجَّل» ولا تقول إن أحداً لم يردّ.
+//   • last_bot_msg_at لردّ الوكيل وحده؛ ردّ الموظف يُعرف من الرسالة الأخيرة.
+//   • social_agent_settings.updated_at لا يتغيّر عند التعديل (قيمة ابتدائية بلا
+//     trigger)، فلا يُعرض «آخر تعديل»: إيقاف ٩ ديسمبر ظهر بتاريخ ٣ ديسمبر.
 //   • handed_off_at يُكتب عند حفظ الليد (save_lead)، لا عند التحويل لموظف.
 //   • رسالة الصادر تحمل الأدوات التي استُعملت في ردّها (tool_calls)، وفيها
 //     رقم الزبون: لا يُمرَّر منها إلى العرض إلا اسم الأداة ونجاحها.
@@ -33,7 +35,11 @@ export type ThreadRow = {
   last_bot_msg_at: string | null;
   handed_off_at: string | null;
   created_at: string;
+  /** آخر رسالة محفوظة — حين تُطلب معها (القائمة و«تحتاج نظرة») */
+  last?: LastMessage | null;
 };
+
+export type LastMessage = { direction: string; model: string | null; body: string; created_at: string };
 
 export type MessageRow = {
   id: string;
@@ -60,7 +66,7 @@ export type PageRow = {
   created_at: string;
 };
 
-export type SettingRow = { key: string; value: unknown; updated_at: string };
+export type SettingRow = { key: string; value: unknown };
 
 // ===== المرشّحات من الرابط =====
 
@@ -136,17 +142,24 @@ export function threadStatus(s: string): ThreadStatus | "unknown" {
 /** الوكيل ينتظر ثواني ثم يردّ؛ خمس دقائق بلا ردّ مسجَّل تستحقّ النظر. */
 export const REPLY_GRACE_MIN = 5;
 
-/** آخر رسالة في محادثةٍ للوكيل من الزبون، ومضت المهلة بلا ردّ محفوظ بعدها. */
-export function awaitingAgentReply(t: ThreadRow, now: Date): boolean {
-  if (t.status !== "bot") return false;
-  const user = ms(t.last_user_msg_at);
-  if (user === null || now.getTime() - user < REPLY_GRACE_MIN * 60_000) return false;
+/**
+ * آخر رسالة من الزبون، ومضت المهلة بلا ردّ محفوظ بعدها من أي أحد.
+ * محادثة الوكيل: تكفيها أوقاتها (ردّ الموظف يحوّل الحالة إلى human فوراً).
+ * محادثة الموظف: من الرسالة الأخيرة؛ إن لم تُحمَّل فلا يُدّعى شيء.
+ */
+export function awaitingReply(t: ThreadRow, now: Date): boolean {
+  const due = (iso: string | null | undefined) => {
+    const at = ms(iso);
+    return at !== null && now.getTime() - at >= REPLY_GRACE_MIN * 60_000;
+  };
+  if (t.status === "human") return t.last?.direction === "in" && due(t.last.created_at);
+  if (t.status !== "bot" || !due(t.last_user_msg_at)) return false;
   const bot = ms(t.last_bot_msg_at);
-  return bot === null || bot < user;
+  return bot === null || bot < (ms(t.last_user_msg_at) ?? 0);
 }
 
 export function lastActivityAt(t: ThreadRow): string {
-  const times = [t.last_user_msg_at, t.last_bot_msg_at, t.created_at].filter((x): x is string => ms(x) !== null);
+  const times = [t.last_user_msg_at, t.last_bot_msg_at, t.last?.created_at ?? null, t.created_at].filter((x): x is string => ms(x) !== null);
   return times.reduce((a, b) => ((ms(b) ?? 0) > (ms(a) ?? 0) ? b : a), times[0] ?? t.created_at);
 }
 
@@ -166,11 +179,16 @@ export function summarizeThreads(rows: ThreadRow[], now: Date): ThreadSummary {
     const st = threadStatus(t.status);
     if (st !== "unknown") s[st] += 1;
     if (t.lead_intake_id) s.withLead += 1;
-    if (awaitingAgentReply(t, now)) s.awaiting += 1;
+    if (awaitingReply(t, now)) s.awaiting += 1;
     const user = ms(t.last_user_msg_at);
     if (user !== null && now.getTime() - user <= 24 * 3_600_000) s.active24h += 1;
   }
   return s;
+}
+
+/** آخر ردّ أرسله الوكيل نفسه في هذه المحادثات */
+export function lastAgentReplyAt(rows: ThreadRow[]): string | null {
+  return rows.reduce<string | null>((a, t) => ((ms(t.last_bot_msg_at) ?? 0) > (ms(a) ?? 0) ? t.last_bot_msg_at : a), null);
 }
 
 /** عدد المحادثات لكل صفحة — لشاشتي النظرة العامة والوكلاء. */
@@ -217,6 +235,17 @@ const ATTACHMENT_KIND: Record<string, string> = {
 export function attachmentKinds(body: string): string[] | null {
   const m = ATTACHMENT.exec(body.trim());
   return m ? m[1].split(" و").map((k) => ATTACHMENT_KIND[k] ?? "other") : null;
+}
+
+export type MessagePreview = { speaker: Speaker; text: string; attachments: string[] | null };
+
+/** سطر آخر رسالة في القائمة: به تُميَّز محادثاتٌ لم يصلنا اسم زبونها */
+export function messagePreview(m: LastMessage): MessagePreview {
+  return {
+    speaker: speakerOf(m),
+    text: m.body.replace(/\s+/g, " ").trim().slice(0, 120),
+    attachments: m.direction === "in" ? attachmentKinds(m.body) : null,
+  };
 }
 
 export type ChatMessage = { id: string; speaker: Speaker; body: string; at: string; tools: ToolUse[]; attachments: string[] | null };
@@ -309,8 +338,7 @@ export type AgentConfig = {
   state: AgentState;
   model: string | null;
   maxHistory: number | null;
-  hasHandoffEmployee: boolean;
-  updatedAt: string | null;
+  handoffEmployeeId: string | null;
 };
 
 /**
@@ -322,13 +350,11 @@ export function parseSettings(rows: SettingRow[]): AgentConfig {
   const m = new Map(rows.map((r) => [r.key, r.value]));
   const str = (k: string) => (typeof m.get(k) === "string" && m.get(k) ? (m.get(k) as string) : null);
   const max = m.has("max_history") ? Number(m.get("max_history")) : NaN;
-  const updatedAt = rows.reduce<string | null>((a, r) => ((ms(r.updated_at) ?? 0) > (ms(a) ?? 0) ? r.updated_at : a), null);
   return {
     state: rows.length === 0 ? "unknown" : m.get("enabled") === false ? "off" : "on",
     model: str("model"),
     maxHistory: Number.isFinite(max) ? max : null,
-    hasHandoffEmployee: str("handoff_employee_id") !== null,
-    updatedAt,
+    handoffEmployeeId: str("handoff_employee_id"),
   };
 }
 
@@ -346,4 +372,10 @@ export function pageIssues(p: PageRow): PageIssue[] {
 export function pageReplying(p: PageRow, state: AgentState): AgentState {
   if (!p.is_active || !p.integration_id) return "off";
   return state;
+}
+
+/** حالة الوكيل على صفحةٍ برقمها. صفحةٌ لم تُقرأ تتبع المفتاح العام. */
+export function agentStateByPage(pages: PageRow[], state: AgentState): (pageId: string) => AgentState {
+  const m = new Map(pages.map((p) => [p.page_id, pageReplying(p, state)]));
+  return (id) => m.get(id) ?? state;
 }

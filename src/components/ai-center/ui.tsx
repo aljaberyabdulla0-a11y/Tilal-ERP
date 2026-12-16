@@ -14,10 +14,23 @@ export function Icon({ name, className = "" }: { name: string; className?: strin
   return <span aria-hidden="true" className={`material-symbols-outlined ${className}`}>{name}</span>;
 }
 
-export function AiPageHead({ title, sub }: { title: string; sub: string }) {
+export function ReadOnlyBadge({ locale, className = "" }: { locale: Locale; className?: string }) {
+  return (
+    <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-surface-sunken px-2.5 py-1 text-xs font-semibold text-ink-secondary ${className}`}>
+      <Icon name="visibility" className="text-[16px]" />
+      {aiText(locale).readOnly}
+    </span>
+  );
+}
+
+/** الشارة هنا للجوال؛ وعلى الأوسع مكانها شريط التنقّل */
+export function AiPageHead({ title, sub, locale }: { title: string; sub: string; locale: Locale }) {
   return (
     <header className="mb-6">
-      <h1 className="text-2xl font-bold text-ink">{title}</h1>
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold text-ink">{title}</h1>
+        <ReadOnlyBadge locale={locale} className="sm:hidden" />
+      </div>
       <p className="mt-1 max-w-3xl text-sm text-ink-secondary">{sub}</p>
     </header>
   );
@@ -58,15 +71,22 @@ export function Tag({ tone, icon, children }: { tone: keyof typeof TONE; icon?: 
   );
 }
 
-export function ThreadStatusTag({ status, locale }: { status: string; locale: Locale }) {
+/** «بيد الوكيل» تُقال حين يردّ الوكيل فعلاً؛ وهو متوقّف فلا أحد يردّ. */
+export function ThreadStatusTag({ status, agent, locale }: { status: string; agent: AgentState; locale: Locale }) {
   const s = threadStatus(status);
   if (s === "unknown") return <Tag tone="muted">{status}</Tag>;
+  if (s === "bot" && agent === "off") return <Tag tone="muted" icon="stop_circle">{aiText(locale).inbox.agentStopped}</Tag>;
   const { tone, icon } = {
     bot: { tone: "brand", icon: "smart_toy" },
     human: { tone: "warning", icon: "support_agent" },
     closed: { tone: "muted", icon: "done_all" },
   }[s] as { tone: keyof typeof TONE; icon: string };
   return <Tag tone={tone} icon={icon}>{aiText(locale).status[s]}</Tag>;
+}
+
+/** أحمر حين كان يجب أن يردّ أحد؛ وأصفر حين يكون الوكيل موقوفاً عمداً */
+export function AwaitingTag({ status, agent, locale }: { status: string; agent: AgentState; locale: Locale }) {
+  return <Tag tone={status === "bot" && agent === "off" ? "warning" : "danger"} icon="hourglass_top">{aiText(locale).inbox.awaiting}</Tag>;
 }
 
 export function AgentStateTag({ state, labels }: { state: AgentState; labels: { on: string; off: string; unknown: string } }) {
@@ -88,18 +108,19 @@ export function ComingSoon({ label, items, locale, className = "" }: {
 }) {
   const soon = aiText(locale).soon;
   return (
-    <div role="group" aria-label={`${label}: ${soon}`} className={className}>
-      <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
+    <div role="group" aria-label={label} className={className}>
+      {/* pe-12 على الجوال: عمود الزرّ العائم يبقى خالياً بجانب النصّ والأزرار */}
+      <p className="mb-2 flex items-center gap-1.5 pe-12 text-xs font-semibold text-ink-secondary lg:pe-0">
         <Icon name="lock_clock" className="text-[16px]" />
         {soon}
       </p>
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap gap-2 pe-12 lg:pe-0">
         {items.map((i) => (
           <button
             key={i.label}
             type="button"
             disabled
-            title={soon}
+            aria-label={`${i.label} (${soon})`}
             className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-md border border-dashed border-line-strong bg-surface-subtle px-3 text-[13px] font-medium text-ink-muted"
           >
             <Icon name={i.icon} className="text-[17px]" />

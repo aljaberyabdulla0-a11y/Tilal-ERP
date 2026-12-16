@@ -34,6 +34,10 @@ describe("ComingSoon", () => {
     expect(html.match(/disabled=""/g)).toHaveLength(2);
     expect(html).not.toMatch(/<a |<form|onclick|href=/i);
     expect(html).toContain(`>${aiText(locale).soon}</p>`);
+    // اسم كل زرٍّ عند قارئ الشاشة يبدأ بفعله هو
+    expect(html).toContain(`aria-label="واحد (${aiText(locale).soon})"`);
+    expect(html).toContain(`aria-label="اثنان (${aiText(locale).soon})"`);
+    expect(html).not.toContain("title=");
   });
   it("العبارة العربية كما طُلبت", () => {
     expect(aiText("ar").soon).toBe("قريباً — يتطلب تفعيل مرحلة الأساس");
@@ -42,13 +46,37 @@ describe("ComingSoon", () => {
 
 describe("ThreadList", () => {
   it("الاسم البديل والقناة والصفحة وبلا ردّ والرابط والتحديد", () => {
-    const html = render(h(ThreadList, { threads: [t], brands, hrefOf: (x) => `/go/${x.id}`, selectedId: "t1", locale: "ar", now: NOW, label: "L" }));
-    for (const s of ["زبون بلا اسم", "إنستغرام", "صفحة اختبار", "بلا ردّ من الوكيل", 'href="/go/t1"', 'aria-current="true"']) expect(html).toContain(s);
+    const html = render(h(ThreadList, { threads: [t], brands, agentOf: () => "on" as const, hrefOf: (x) => `/go/${x.id}`, selectedId: "t1", locale: "ar", now: NOW, label: "L" }));
+    for (const s of ["زبون بلا اسم", "إنستغرام", "صفحة اختبار", "بلا ردّ مسجَّل", "بيد الوكيل", 'href="/go/t1"', 'aria-current="true"']) expect(html).toContain(s);
   });
   it("بالإنجليزية بلا نصّ عربي من الواجهة", () => {
-    const html = render(h(ThreadList, { threads: [{ ...t, user_name: "Test" }], brands: new Map([["100", "Page"]]), hrefOf: () => "/", locale: "en", now: NOW, label: "L" }));
-    expect(html).toContain("No agent reply");
+    const html = render(h(ThreadList, { threads: [{ ...t, user_name: "Test" }], brands: new Map([["100", "Page"]]), agentOf: () => "off" as const, hrefOf: () => "/", locale: "en", now: NOW, label: "L" }));
+    expect(html).toContain("No reply on record");
+    expect(html).toContain("Agent stopped");
     expect(html).not.toMatch(/[\u0600-\u06FF]/);
+  });
+});
+
+describe("الوكيل متوقّف", () => {
+  const list = (agent: "on" | "off", p: Partial<ThreadRow> = {}) =>
+    render(h(ThreadList, { threads: [{ ...t, ...p }], brands, agentOf: () => agent, hrefOf: () => "/", locale: "ar", now: NOW, label: "L" }));
+  it("لا يُقال «بيد الوكيل»، والانتظار أصفر لا أحمر", () => {
+    const html = list("off");
+    expect(html).toContain("الوكيل متوقّف");
+    expect(html).not.toContain("بيد الوكيل");
+    expect(html).toContain("bg-warning-50");
+    expect(html).not.toContain("bg-danger-50");
+    expect(list("on")).toContain("bg-danger-50");
+  });
+  it("محادثة الموظف تبقى بيد موظف", () => {
+    expect(list("off", { status: "human" })).toContain("بيد موظف");
+  });
+  it("مقطع آخر رسالة يظهر، والمرفق بنوعه", () => {
+    const last = { direction: "in", model: null, created_at: ago(30) };
+    expect(list("off", { last: { ...last, body: "قسط شهري شكد" } })).toContain("قسط شهري شكد");
+    const img = list("off", { last: { ...last, body: "[أرسل الزبون صورة — لا تستطيع فتحها؛ اطلب منه يكتب سؤاله]" } });
+    expect(img).toContain("صورة");
+    expect(img).not.toContain("لا تستطيع");
   });
 });
 
@@ -125,7 +153,7 @@ it("ActivityList يربط بالمحادثة ولا يعرض نصّ الرسال
 });
 
 it("الحالة نصٌّ لا لونٌ وحده، والقيمة غير المعروفة تظهر كما هي", () => {
-  expect(render(h(ThreadStatusTag, { status: "human", locale: "en" }))).toContain("With an employee");
-  expect(render(h(ThreadStatusTag, { status: "new_state", locale: "ar" }))).toContain("new_state");
+  expect(render(h(ThreadStatusTag, { status: "human", agent: "on", locale: "en" }))).toContain("With an employee");
+  expect(render(h(ThreadStatusTag, { status: "new_state", agent: "on", locale: "ar" }))).toContain("new_state");
   expect(render(h(AgentStateTag, { state: "off", labels: aiText("ar").agent }))).toContain("متوقّف");
 });

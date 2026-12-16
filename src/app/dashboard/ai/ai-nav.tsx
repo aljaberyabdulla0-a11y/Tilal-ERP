@@ -4,10 +4,11 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useI18n } from "@/lib/i18n/client";
 import { PendingBar } from "@/components/ai-center/pending-nav";
+import { ReadOnlyBadge } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 
 // تنقّل مركز الذكاء — نفس شكل شريط التسويق (mkt-nav)، بطبقة واحدة: أربع
-// شاشات لا تحتاج مجموعات.
+// شاشات لا تحتاج مجموعات. على الجوال الأربع ظاهرة معاً بلا سحب.
 const B = "/dashboard/ai";
 
 export default function AiNav() {
@@ -21,8 +22,8 @@ export default function AiNav() {
     { href: `${B}/activity`, label: x.tabs.activity, icon: "history" },
   ];
   return (
-    <div className="relative flex items-center gap-3 border-b border-line bg-surface pe-4 sm:pe-6 print:hidden">
-      <nav aria-label={x.navLabel} className="scrollbar-hide flex min-w-0 flex-1 gap-1 overflow-x-auto ps-4 sm:ps-6">
+    <div className="relative flex items-center gap-3 border-b border-line bg-surface sm:pe-6 print:hidden">
+      <nav aria-label={x.navLabel} className="grid min-w-0 flex-1 grid-cols-4 sm:flex sm:gap-1 sm:ps-6">
         {tabs.map((t) => {
           const on = t.href === B ? pathname === B : pathname.startsWith(t.href);
           return (
@@ -30,7 +31,7 @@ export default function AiNav() {
               key={t.href}
               href={t.href}
               aria-current={on ? "page" : undefined}
-              className={`flex items-center gap-1 whitespace-nowrap border-b-2 px-3 py-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+              className={`flex min-w-0 flex-col items-center gap-0.5 border-b-2 px-1 py-2 text-center text-xs leading-tight sm:flex-row sm:gap-1 sm:whitespace-nowrap sm:px-3 sm:py-3 sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
                 on ? "border-brand-600 font-semibold text-brand-600" : "border-transparent text-gray-500 hover:text-brand-600"
               }`}
             >
@@ -40,10 +41,7 @@ export default function AiNav() {
           );
         })}
       </nav>
-      <span className="hidden shrink-0 items-center gap-1 rounded-full bg-surface-sunken px-2.5 py-1 text-xs font-semibold text-ink-secondary sm:inline-flex">
-        <span aria-hidden="true" className="material-symbols-outlined text-[15px]">visibility</span>
-        {x.readOnly}
-      </span>
+      <ReadOnlyBadge locale={locale} className="hidden sm:inline-flex" />
       <PendingBar label={x.loading} />
     </div>
   );

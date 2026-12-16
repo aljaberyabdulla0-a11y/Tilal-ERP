@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  attachmentKinds, awaitingAgentReply, buildActivity, inboxHref, lastActivityAt, likePattern, pageIssues, pageReplying,
+  agentStateByPage, attachmentKinds, awaitingReply, buildActivity, inboxHref, lastActivityAt, lastAgentReplyAt, likePattern, messagePreview, pageIssues, pageReplying,
   parseActivityKind, parseInboxFilters, parseSettings, speakerOf, summarizeThreads, threadsPerPage, toChatMessages, toolUses,
-  type MessageRow, type PageRow, type ThreadRow,
+  type LastMessage, type MessageRow, type PageRow, type ThreadRow,
 } from "./ai-center";
 
 const NOW = new Date("2026-12-16T12:00:00Z");
@@ -13,6 +13,7 @@ const thread = (p: Partial<ThreadRow> = {}): ThreadRow => ({
   id: ID, platform: "messenger", page_id: "100", user_name: null, status: "bot", project_id: null, lead_intake_id: null,
   client_id: null, last_user_msg_at: null, last_bot_msg_at: null, handed_off_at: null, created_at: ago(1000), ...p,
 });
+const last = (p: Partial<LastMessage> = {}): LastMessage => ({ direction: "in", model: null, body: "x", created_at: ago(60), ...p });
 const message = (p: Partial<MessageRow> = {}): MessageRow => ({
   id: "m1", thread_id: ID, direction: "in", body: "hi", tool_calls: null, model: null, tokens_in: null, tokens_out: null,
   created_at: ago(10), ...p,
@@ -70,24 +71,50 @@ it("likePattern يهرّب رموز البدل", () => {
   expect(likePattern("50%_a\\b*")).toBe("%50\\%\\_a\\\\b%");
 });
 
-describe("awaitingAgentReply", () => {
+describe("awaitingReply", () => {
   it("آخر رسالة من الزبون ومضت المهلة", () => {
-    expect(awaitingAgentReply(thread({ last_user_msg_at: ago(6) }), NOW)).toBe(true);
-    expect(awaitingAgentReply(thread({ last_user_msg_at: ago(6), last_bot_msg_at: ago(20) }), NOW)).toBe(true);
+    expect(awaitingReply(thread({ last_user_msg_at: ago(6) }), NOW)).toBe(true);
+    expect(awaitingReply(thread({ last_user_msg_at: ago(6), last_bot_msg_at: ago(20) }), NOW)).toBe(true);
   });
   it("ليست منتظرة: ضمن المهلة، أو رُدّ عليها، أو بلا رسالة", () => {
-    expect(awaitingAgentReply(thread({ last_user_msg_at: ago(2) }), NOW)).toBe(false);
-    expect(awaitingAgentReply(thread({ last_user_msg_at: ago(30), last_bot_msg_at: ago(29) }), NOW)).toBe(false);
-    expect(awaitingAgentReply(thread(), NOW)).toBe(false);
+    expect(awaitingReply(thread({ last_user_msg_at: ago(2) }), NOW)).toBe(false);
+    expect(awaitingReply(thread({ last_user_msg_at: ago(30), last_bot_msg_at: ago(29) }), NOW)).toBe(false);
+    expect(awaitingReply(thread(), NOW)).toBe(false);
   });
   it("لا حكم على محادثة الموظف: ردّه قد لا يصلنا", () => {
-    expect(awaitingAgentReply(thread({ status: "human", last_user_msg_at: ago(600) }), NOW)).toBe(false);
+    expect(awaitingReply(thread({ status: "human", last_user_msg_at: ago(600) }), NOW)).toBe(false);
+    expect(awaitingReply(thread({ status: "closed", last_user_msg_at: ago(600), last: last({ created_at: ago(600) }) }), NOW)).toBe(false);
+  });
+  it("محادثة موظف: تنتظر حين تكون آخر رسالة محفوظة من الزبون", () => {
+    const human = (p: Partial<LastMessage>) => thread({ status: "human", last_user_msg_at: ago(600), last: last(p) });
+    expect(awaitingReply(human({ created_at: ago(600) }), NOW)).toBe(true);
+    expect(awaitingReply(human({ created_at: ago(1) }), NOW)).toBe(false);
+    expect(awaitingReply(human({ direction: "out", model: "human", created_at: ago(590) }), NOW)).toBe(false);
   });
 });
 
 it("lastActivityAt يأخذ الأحدث ويسقط على النشأة", () => {
   expect(lastActivityAt(thread({ last_user_msg_at: ago(5), last_bot_msg_at: ago(3) }))).toBe(ago(3));
   expect(lastActivityAt(thread())).toBe(ago(1000));
+  // ردّ الموظف لا يغيّر last_bot_msg_at، فيُؤخذ من الرسالة الأخيرة
+  expect(lastActivityAt(thread({ last_user_msg_at: ago(5), last: last({ created_at: ago(2) }) }))).toBe(ago(2));
+});
+
+it("lastAgentReplyAt: أحدث ردّ للوكيل، أو لا شيء", () => {
+  expect(lastAgentReplyAt([thread({ last_bot_msg_at: ago(90) }), thread({ last_bot_msg_at: ago(10) }), thread()])).toBe(ago(10));
+  expect(lastAgentReplyAt([thread()])).toBeNull();
+});
+
+it("messagePreview: سطرٌ واحد، والمرفق مرفقٌ لا تعليمة", () => {
+  expect(messagePreview(last({ body: " قسط\n\nشهري  شكد " }))).toEqual({ speaker: "customer", text: "قسط شهري شكد", attachments: null });
+  expect(messagePreview(last({ body: "[أرسل الزبون صورة — لا تستطيع فتحها؛ اطلب منه يكتب سؤاله]" })).attachments).toEqual(["image"]);
+  expect(messagePreview(last({ direction: "out", model: "human", body: "س".repeat(500) }))).toMatchObject({ speaker: "staff", text: "س".repeat(120) });
+});
+
+it("agentStateByPage: المفتاح العام ثم الصفحة، وصفحة غير مقروءة تتبع العام", () => {
+  const of = agentStateByPage([page(), page({ page_id: "2", is_active: false })], "on");
+  expect([of(page().page_id), of("2"), of("unknown-page")]).toEqual(["on", "off", "on"]);
+  expect(agentStateByPage([page()], "off")(page().page_id)).toBe("off");
 });
 
 it("summarizeThreads وthreadsPerPage", () => {
@@ -167,7 +194,7 @@ describe("buildActivity", () => {
 });
 
 describe("الإعدادات والصفحات", () => {
-  const row = (key: string, value: unknown, updated_at = ago(5)) => ({ key, value, updated_at });
+  const row = (key: string, value: unknown) => ({ key, value });
   it("كما تقرؤها الدالّة: false وحدها توقف الوكيل", () => {
     expect(parseSettings([row("enabled", true)]).state).toBe("on");
     expect(parseSettings([row("enabled", false)]).state).toBe("off");
@@ -175,8 +202,8 @@ describe("الإعدادات والصفحات", () => {
     expect(parseSettings([]).state).toBe("unknown");
   });
   it("القيم والتاريخ الأحدث، ومفتاح غير معروف لا يخرج", () => {
-    const c = parseSettings([row("model", "claude-sonnet-5-5"), row("max_history", 20, ago(1)), row("handoff_employee_id", ID), row("api_key", "sk-secret")]);
-    expect(c).toEqual({ state: "on", model: "claude-sonnet-5-5", maxHistory: 20, hasHandoffEmployee: true, updatedAt: ago(1) });
+    const c = parseSettings([row("model", "claude-sonnet-5-5"), row("max_history", 20), row("handoff_employee_id", ID), row("api_key", "sk-secret")]);
+    expect(c).toEqual({ state: "on", model: "claude-sonnet-5-5", maxHistory: 20, handoffEmployeeId: ID });
     expect(JSON.stringify(c)).not.toContain("secret");
   });
   it("الصفحة تردّ إن كانت فعّالة ولها رمز والوكيل يعمل", () => {

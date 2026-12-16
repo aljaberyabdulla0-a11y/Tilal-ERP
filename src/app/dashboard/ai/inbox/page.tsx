@@ -8,15 +8,16 @@ import { ErrorState } from "@/components/dashboard/states";
 import { PendingArea, PendingForm, PendingLink } from "@/components/ai-center/pending-nav";
 import Conversation from "@/components/ai-center/conversation";
 import { ConversationSkeleton, CustomerSkeleton, INBOX_GRID, PANE_GRID, ThreadListSkeleton, ThreadPaneSkeleton } from "@/components/ai-center/skeletons";
+import ScrollToLatest from "@/components/ai-center/scroll-to-latest";
 import ThreadList from "@/components/ai-center/thread-list";
-import { AiPageHead, ComingSoon, FilterChip, Icon, Tag, ThreadStatusTag, When, listSep, platformLabel } from "@/components/ai-center/ui";
+import { AiPageHead, AwaitingTag, ComingSoon, FilterChip, Icon, ReadOnlyBadge, ThreadStatusTag, fullTime, listSep, platformLabel } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
 import {
-  INBOX_PAGE_SIZE, PLATFORMS, THREAD_MESSAGES_LIMIT, THREAD_STATUSES, awaitingAgentReply, inboxHref, parseInboxFilters,
+  INBOX_PAGE_SIZE, PLATFORMS, THREAD_MESSAGES_LIMIT, THREAD_STATUSES, agentStateByPage, awaitingReply, inboxHref, parseInboxFilters, parseSettings,
   toChatMessages, type InboxFilters, type PageRow, type SearchParams,
 } from "@/lib/ai-center";
-import { getInboxThreads, getLinkedCrm, getPages, getProjectNames, getThread, getThreadMessages } from "@/lib/ai-center-server";
+import { getInboxThreads, getLinkedCrm, getPages, getProjectNames, getSettings, getThread, getThreadMessages } from "@/lib/ai-center-server";
 
 // ============================================================
 // صندوق المحادثات — قراءة فقط. الحالة كلّها في الرابط: المرشّحات والصفحة
@@ -42,7 +43,7 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
     <>
       {/* الجوال: عنوان الشاشة يترك مكانه للمحادثة المفتوحة، ويبقى لقارئ الشاشة */}
       <PendingArea className={f.threadId ? HEAD_ASIDE : ""} classes={{ thread: HEAD_ASIDE, back: "block" }}>
-        <AiPageHead title={i.title} sub={i.sub} />
+        <AiPageHead title={i.title} sub={i.sub} locale={locale} />
       </PendingArea>
 
       <PendingArea {...listSide}>
@@ -50,7 +51,7 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
           <nav aria-label={i.filters} className="flex flex-wrap gap-1.5">
             <FilterChip href={inboxHref(f, { status: null, threadId: null, page: 1 })} active={!f.status}>{i.allStatuses}</FilterChip>
             {THREAD_STATUSES.map((s) => (
-              <FilterChip key={s} href={inboxHref(f, { status: s, threadId: null, page: 1 })} active={f.status === s}>{x.status[s]}</FilterChip>
+              <FilterChip key={s} href={inboxHref(f, { status: s, threadId: null, page: 1 })} active={f.status === s}>{s === "bot" ? i.botFilter : x.status[s]}</FilterChip>
             ))}
           </nav>
           <Suspense fallback={<div className="skeleton h-9 w-72 max-w-full" />}>
@@ -69,15 +70,19 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
         <PendingArea className="min-w-0" classes={{ back: "hidden lg:block" }} fallbacks={{ thread: pane }}>
           {f.threadId ? (
             <>
-              <PendingLink href={inboxHref(f, { threadId: null })} kind="back" className="dash-focus mb-3 inline-flex items-center gap-1 rounded text-sm font-semibold text-brand-700 lg:hidden">
-                <Icon name="arrow_back" className="text-[18px] rtl:-scale-x-100" />{i.back}
-              </PendingLink>
+              {/* الجوال: ثابتٌ تحت ترويسة النظام، فالمحادثة تُفتح من آخرها */}
+              <div className="sticky top-14 z-20 -mx-4 -mt-4 mb-3 flex items-center justify-between gap-3 border-b border-line bg-surface px-4 py-2 sm:-mx-6 sm:-mt-6 sm:px-6 lg:hidden">
+                <PendingLink href={inboxHref(f, { threadId: null })} kind="back" className="dash-focus inline-flex items-center gap-1 rounded py-1 text-sm font-semibold text-brand-700">
+                  <Icon name="arrow_back" className="text-[18px] rtl:-scale-x-100" />{i.back}
+                </PendingLink>
+                <ReadOnlyBadge locale={locale} className="sm:hidden" />
+              </div>
               <div className={PANE_GRID}>
                 <Suspense key={`c:${f.threadId}`} fallback={<ConversationSkeleton label={x.loading} />}>
                   <ConversationPane id={f.threadId} locale={locale} now={now} />
                 </Suspense>
                 <Suspense key={`p:${f.threadId}`} fallback={<CustomerSkeleton label={x.loading} />}>
-                  <CustomerPanel id={f.threadId} locale={locale} now={now} />
+                  <CustomerPanel id={f.threadId} locale={locale} />
                 </Suspense>
               </div>
             </>
@@ -117,7 +122,7 @@ async function FilterForm({ f, locale }: { f: InboxFilters; locale: Locale }) {
 
 async function ThreadsSection({ f, locale, now }: { f: InboxFilters; locale: Locale; now: Date }) {
   const i = aiText(locale).inbox;
-  const [threads, pages] = await Promise.all([getInboxThreads(f), getPages()]);
+  const [threads, pages, settings] = await Promise.all([getInboxThreads(f), getPages(), getSettings()]);
   const filtered = !!(f.status || f.platform || f.pageId || f.q);
   return (
     <section aria-label={i.list} className="dash-card overflow-hidden">
@@ -130,6 +135,7 @@ async function ThreadsSection({ f, locale, now }: { f: InboxFilters; locale: Loc
         <>
           <div className="lg:max-h-[calc(100vh-19rem)] lg:min-h-[320px] lg:overflow-y-auto">
             <ThreadList threads={threads.data} brands={brandNames(pages.data)} selectedId={f.threadId}
+              agentOf={agentStateByPage(pages.data, parseSettings(settings.data).state)}
               hrefOf={(t) => inboxHref(f, { threadId: t.id })} locale={locale} now={now} label={i.list} />
           </div>
           <InboxPager f={f} total={threads.total} shown={threads.data.length} locale={locale} />
@@ -143,8 +149,9 @@ const brandNames = (pages: PageRow[]) => new Map(pages.map((p) => [p.page_id, p.
 
 const HEAD_ASIDE = "sr-only lg:not-sr-only";
 
-// المحادثة تنتهي فوق الزرّ العائم: آخر رسالة ظاهرة لحظة الفتح بلا تمرير
-const CHAT_HEIGHT = "min-h-[240px] max-h-[calc(100svh-22rem)] lg:min-h-[280px] lg:max-h-[calc(100vh-33rem)]";
+// صندوق الرسائل على الشاشة الكبيرة وحدها: آخر رسالة فوق الزرّ العائم. على
+// الجوال لا حدّ للارتفاع، والصفحة هي التي تتمرّر (ScrollToLatest).
+const CHAT_HEIGHT = "lg:min-h-[280px] lg:max-h-[calc(100vh-33rem)]";
 
 const FIELD = "dash-focus h-9 rounded-md border border-line-strong bg-surface px-2.5 text-[13px] text-ink placeholder:text-ink-muted";
 
@@ -167,11 +174,12 @@ function InboxPager({ f, total, shown, locale }: { f: InboxFilters; total: numbe
 async function ConversationPane({ id, locale, now }: { id: string; locale: Locale; now: Date }) {
   const x = aiText(locale);
   const i = x.inbox;
-  const [thread, messages, pages] = await Promise.all([getThread(id), getThreadMessages(id), getPages()]);
+  const [thread, messages, pages, settings] = await Promise.all([getThread(id), getThreadMessages(id), getPages(), getSettings()]);
   if (thread.error) return <ErrorState detail={thread.error} />;
   if (!thread.data) return <div className="dash-card"><EmptyState icon="search_off" title={i.notFound} hint={i.notFoundHint} /></div>;
 
-  const t = thread.data;
+  const t = { ...thread.data, last: messages.data[0] ?? null };
+  const agent = agentStateByPage(pages.data, parseSettings(settings.data).state)(t.page_id);
   const c = i.controls;
   return (
     <section aria-label={t.user_name || i.unnamed} className="dash-card overflow-hidden">
@@ -180,8 +188,8 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
           <h2 className="truncate text-base font-bold text-ink"><bdi>{t.user_name || i.unnamed}</bdi></h2>
           <p className="text-xs text-ink-muted">{platformLabel(t.platform, locale)}{listSep(locale)}<bdi>{brandNames(pages.data).get(t.page_id) ?? t.page_id}</bdi></p>
         </div>
-        {awaitingAgentReply(t, now) && <Tag tone="danger" icon="hourglass_top">{i.awaiting}</Tag>}
-        <ThreadStatusTag status={t.status} locale={locale} />
+        {awaitingReply(t, now) && <AwaitingTag status={t.status} agent={agent} locale={locale} />}
+        <ThreadStatusTag status={t.status} agent={agent} locale={locale} />
       </header>
       {messages.error ? <ErrorState compact detail={messages.error} />
         : messages.data.length === 0 ? <EmptyState icon="chat_bubble" title={i.noMessages} />
@@ -189,6 +197,7 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
           <>
             {messages.truncated && <p className="border-b border-line bg-surface-subtle px-4 py-2 text-center text-xs text-ink-muted">{fill(i.truncated, { n: fmtNumber(THREAD_MESSAGES_LIMIT, locale) })}</p>}
             <Conversation messages={toChatMessages(messages.data)} locale={locale} className={CHAT_HEIGHT} />
+            <ScrollToLatest />
           </>
         )}
       <ComingSoon className="border-t border-line px-4 py-3" label={i.controlsLabel} locale={locale} items={[
@@ -199,19 +208,21 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
   );
 }
 
-async function CustomerPanel({ id, locale, now }: { id: string; locale: Locale; now: Date }) {
+async function CustomerPanel({ id, locale }: { id: string; locale: Locale }) {
   const i = aiText(locale).inbox;
   const { data: t } = await getThread(id);
   if (!t) return null; // الخطأ أو «غير موجودة» يقوله لوح المحادثة
   const [crm, projects] = await Promise.all([getLinkedCrm(t), getProjectNames([t.project_id])]);
   const rows: [string, React.ReactNode][] = [];
+  // تاريخٌ كامل دائماً: النسبيّ ينقلب تاريخاً بعد أسبوع فتختلف البطاقات
+  const at = (iso: string) => <time dateTime={iso}>{fullTime(iso, locale)}</time>;
   if (crm.client?.stage) rows.push([i.stage, tValue(crm.client.stage, locale)]);
   if (crm.intake) rows.push([i.intake, tValue(crm.intake.status, locale)]);
-  if (t.handed_off_at) rows.push([i.savedAt, <When key="h" iso={t.handed_off_at} locale={locale} now={now} />]);
+  if (t.handed_off_at) rows.push([i.savedAt, at(t.handed_off_at)]);
   const project = t.project_id ? projects.get(t.project_id) : null;
   if (project) rows.push([i.project, <bdi key="p">{project}</bdi>]);
-  rows.push([i.started, <When key="s" iso={t.created_at} locale={locale} now={now} />]);
-  rows.push([i.lastCustomer, <When key="l" iso={t.last_user_msg_at} locale={locale} now={now} />]);
+  rows.push([i.started, at(t.created_at)]);
+  if (t.last_user_msg_at) rows.push([i.lastCustomer, at(t.last_user_msg_at)]);
 
   return (
     <aside aria-label={i.details} className="dash-card p-4">

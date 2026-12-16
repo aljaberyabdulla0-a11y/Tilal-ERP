@@ -42,12 +42,21 @@ describe("مركز الذكاء: قراءة فقط", () => {
     for (const [what, re] of FORBIDDEN) expect(re.test(src), what).toBe(false);
   });
 
-  it("الجداول المقروءة: جداول الوكيل الأربعة والـCRM المرتبط وحدها", () => {
+  it("الجداول المقروءة: جداول الوكيل الأربعة والـCRM المرتبط وأسماء الموظفين وحدها", () => {
     const used = new Set(files.flatMap((f) => Array.from(code(f).matchAll(/\.from\(\s*["'](\w+)["']/g)).map((m) => m[1])));
     expect(Array.from(used).sort()).toEqual([
-      "clients", "crm_lead_intake", "projects",
+      "clients", "crm_lead_intake", "employees", "projects",
       "social_agent_messages", "social_agent_pages", "social_agent_settings", "social_agent_threads",
     ]);
+  });
+
+  it("من employees الاسم وحده", () => {
+    const server = code(join(ROOT, "src/lib/ai-center-server.ts"));
+    expect(Array.from(server.matchAll(/\.from\("employees"\)\.select\("([^"]*)"\)/g)).map((m) => m[1])).toEqual(["id, full_name"]);
+  });
+
+  it("لا «آخر تعديل» من updated_at: القاعدة لا تحدّثه عند الإيقاف", () => {
+    for (const f of files) expect(code(f), rel(f)).not.toContain("updated_at");
   });
 
   it("معرّف الزبون عند Meta لا يُطلب", () => {
@@ -56,7 +65,7 @@ describe("مركز الذكاء: قراءة فقط", () => {
 
   it("المتصفح يستلم التنقّل وحده: لا بيانات ولا قراءات", () => {
     expect(files.filter((f) => /^\s*["']use client["']/.test(readFileSync(f, "utf8"))).map(rel).sort())
-      .toEqual(["src/app/dashboard/ai/ai-nav.tsx", "src/components/ai-center/pending-nav.tsx"]);
+      .toEqual(["src/app/dashboard/ai/ai-nav.tsx", "src/components/ai-center/pending-nav.tsx", "src/components/ai-center/scroll-to-latest.tsx"]);
   });
 
   it("لا جلب مسبق لروابط القوائم: كل رابطٍ ظاهر كان يشغّل استعلامات الصفحة كاملة", () => {

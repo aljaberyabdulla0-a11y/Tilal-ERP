@@ -2,7 +2,7 @@ import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
 import {
   INBOX_PAGE_SIZE, THREAD_MESSAGES_LIMIT, likePattern,
-  type InboxFilters, type MessageRow, type PageRow, type SettingRow, type ThreadRow,
+  type InboxFilters, type LastMessage, type MessageRow, type PageRow, type SettingRow, type ThreadRow,
 } from "@/lib/ai-center";
 
 // ============================================================
@@ -19,6 +19,10 @@ import {
 
 const THREAD_COLS =
   "id, platform, page_id, user_name, status, project_id, lead_intake_id, client_id, last_user_msg_at, last_bot_msg_at, handed_off_at, created_at";
+// آخر رسالة لكل محادثة في الطلب نفسه (order + limit على الجدول المضمَّن)
+const LAST = "last:social_agent_messages(direction, model, body, created_at)";
+const LAST_FIRST = { referencedTable: "last", ascending: false } as const;
+const LAST_ONE = { referencedTable: "last" } as const;
 const MESSAGE_COLS = "id, thread_id, direction, body, tool_calls, model, tokens_in, tokens_out, created_at";
 const PAGE_COLS =
   "page_id, ig_account_id, brand_name, persona, project_ids, default_project_id, integration_id, assign_to, is_active, created_at";
@@ -35,11 +39,11 @@ export const getPages = cache(async (): Promise<Read<PageRow[]>> => {
   return { data: (data ?? []) as PageRow[], error: error?.message ?? null };
 });
 
-export async function getSettings(): Promise<Read<SettingRow[]>> {
+export const getSettings = cache(async (): Promise<Read<SettingRow[]>> => {
   const supabase = await createClient();
-  const { data, error } = await supabase.from("social_agent_settings").select("key, value, updated_at");
+  const { data, error } = await supabase.from("social_agent_settings").select("key, value");
   return { data: (data ?? []) as SettingRow[], error: error?.message ?? null };
-}
+});
 
 /** أحدث المحادثات نشأةً مع العدد الكلّي الحقيقي. */
 export async function getRecentThreads(limit = SUMMARY_LIMIT): Promise<Read<ThreadRow[]> & { total: number }> {
@@ -54,7 +58,7 @@ export async function getRecentThreads(limit = SUMMARY_LIMIT): Promise<Read<Thre
 
 export async function getInboxThreads(f: InboxFilters): Promise<Read<ThreadRow[]> & { total: number }> {
   const supabase = await createClient();
-  let q = supabase.from("social_agent_threads").select(THREAD_COLS, { count: "exact" });
+  let q = supabase.from("social_agent_threads").select(`${THREAD_COLS}, ${LAST}`, { count: "exact" });
   if (f.status) q = q.eq("status", f.status);
   if (f.platform) q = q.eq("platform", f.platform);
   if (f.pageId) q = q.eq("page_id", f.pageId);
@@ -63,10 +67,27 @@ export async function getInboxThreads(f: InboxFilters): Promise<Read<ThreadRow[]
   const { data, error, count } = await q
     .order("last_user_msg_at", { ascending: false, nullsFirst: false })
     .order("id")
+    .order("created_at", LAST_FIRST)
+    .limit(1, LAST_ONE)
     .range(from, from + INBOX_PAGE_SIZE - 1);
   // صفحةٌ بعد الأخيرة (رابط قديم) ليست عطلاً
   if (error?.code === "PGRST103") return { data: [], total: count ?? 0, error: null };
-  return { data: (data ?? []) as ThreadRow[], total: count ?? data?.length ?? 0, error: error?.message ?? null };
+  const rows = ((data ?? []) as unknown as (ThreadRow & { last: LastMessage[] })[]).map((t) => ({ ...t, last: t.last?.[0] ?? null }));
+  return { data: rows, total: count ?? rows.length, error: error?.message ?? null };
+}
+
+/** آخر رسالة لمحادثاتٍ بعينها. العدد محدود عند المستدعي: المعرّفات في الرابط. */
+export async function getLastMessages(ids: string[]): Promise<Read<Map<string, LastMessage>>> {
+  if (ids.length === 0) return { data: new Map(), error: null };
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("social_agent_threads")
+    .select(`id, ${LAST}`)
+    .in("id", ids)
+    .order("created_at", LAST_FIRST)
+    .limit(1, LAST_ONE);
+  const rows = (data ?? []) as unknown as { id: string; last: LastMessage[] }[];
+  return { data: new Map(rows.flatMap((r) => (r.last?.[0] ? [[r.id, r.last[0]] as const] : []))), error: error?.message ?? null };
 }
 
 export const getThread = cache(async (id: string): Promise<Read<ThreadRow | null>> => {
@@ -114,6 +135,15 @@ export async function getProjectNames(ids: (string | null)[]): Promise<Map<strin
   const supabase = await createClient();
   const { data } = await supabase.from("projects").select("id, name").in("id", unique);
   return new Map((data ?? []).map((p) => [p.id as string, p.name as string]));
+}
+
+/** أسماء الموظفين. سياسة employees تُظهرها للإدارة؛ لغيرها يعود الاسم غائباً. */
+export async function getEmployeeNames(ids: (string | null)[]): Promise<Map<string, string>> {
+  const unique = Array.from(new Set(ids.filter((x): x is string => !!x)));
+  if (unique.length === 0) return new Map();
+  const supabase = await createClient();
+  const { data } = await supabase.from("employees").select("id, full_name").in("id", unique);
+  return new Map((data ?? []).map((e) => [e.id as string, e.full_name as string]));
 }
 
 export type LinkedCrm = {

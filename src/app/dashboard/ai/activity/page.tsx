@@ -33,7 +33,7 @@ export default async function AiActivityPage({ searchParams }: { searchParams: S
 
   return (
     <>
-      <AiPageHead title={a.title} sub={a.sub} />
+      <AiPageHead title={a.title} sub={a.sub} locale={locale} />
       {error ? <ErrorState detail={error} /> : all.length === 0 ? (
         <div className="dash-card"><EmptyState icon="history" title={a.empty} hint={a.emptyHint} /></div>
       ) : (

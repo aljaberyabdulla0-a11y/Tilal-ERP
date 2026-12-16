@@ -35,6 +35,10 @@ export type ThreadRow = {
   last_bot_msg_at: string | null;
   handed_off_at: string | null;
   created_at: string;
+  // أعمدة 237
+  assigned_employee_id?: string | null;
+  taken_over_by?: string | null;
+  closed_at?: string | null;
   /** آخر رسالة محفوظة — حين تُطلب معها (القائمة و«تحتاج نظرة») */
   last?: LastMessage | null;
 };
@@ -146,6 +150,8 @@ export const REPLY_GRACE_MIN = 5;
  * آخر رسالة من الزبون، ومضت المهلة بلا ردّ محفوظ بعدها من أي أحد.
  * محادثة الوكيل: تكفيها أوقاتها (ردّ الموظف يحوّل الحالة إلى human فوراً).
  * محادثة الموظف: من الرسالة الأخيرة؛ إن لم تُحمَّل فلا يُدّعى شيء.
+ * والمنتهية: ما كتبه الزبون بعد إنهائها. الوكيل لا يردّ فيها، فلولا هذا
+ * لضاعت رسالته بلا أثر.
  */
 export function awaitingReply(t: ThreadRow, now: Date): boolean {
   const due = (iso: string | null | undefined) => {
@@ -153,6 +159,7 @@ export function awaitingReply(t: ThreadRow, now: Date): boolean {
     return at !== null && now.getTime() - at >= REPLY_GRACE_MIN * 60_000;
   };
   if (t.status === "human") return t.last?.direction === "in" && due(t.last.created_at);
+  if (t.status === "closed") return !!t.closed_at && (ms(t.last_user_msg_at) ?? 0) > (ms(t.closed_at) ?? 0) && due(t.last_user_msg_at);
   if (t.status !== "bot" || !due(t.last_user_msg_at)) return false;
   const bot = ms(t.last_bot_msg_at);
   return bot === null || bot < (ms(t.last_user_msg_at) ?? 0);

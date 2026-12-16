@@ -33,7 +33,7 @@ export default async function AiOverviewPage() {
   const time = (iso: string) => new Date(iso).getTime();
   const newestFirst = (a: ThreadRow, b: ThreadRow) => time(lastActivityAt(b)) - time(lastActivityAt(a));
   const human = threads.data.filter((t) => t.status === "human").sort(newestFirst);
-  const unanswered = threads.data.filter((t) => t.status === "bot" && awaitingReply(t, now)).sort(newestFirst);
+  const unanswered = threads.data.filter((t) => t.status !== "human" && awaitingReply(t, now)).sort(newestFirst);
   const last = await getLastMessages([...human.slice(0, HUMAN_LIMIT), ...unanswered.slice(0, ATTENTION_ROWS)].map((t) => t.id));
   const withLast = (t: ThreadRow): ThreadRow => ({ ...t, last: last.data.get(t.id) ?? null });
 
@@ -60,7 +60,7 @@ export default async function AiOverviewPage() {
 
   return (
     <>
-      <AiPageHead title={o.title} sub={o.sub} locale={locale} />
+      <AiPageHead title={o.title} sub={o.sub} locale={locale} readOnly />
 
       <div className="mb-6 flex flex-wrap items-center gap-x-3 gap-y-2">
         <AgentStateTag state={config.state} labels={x.agent} />

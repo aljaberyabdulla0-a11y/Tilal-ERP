@@ -1,3 +1,4 @@
+import type { ActionError } from "@/lib/ai-center-actions";
 import type { Locale } from "@/lib/i18n/config";
 import type { ActivityKind, PageIssue, Speaker, ThreadStatus } from "@/lib/ai-center";
 
@@ -7,14 +8,108 @@ import type { ActivityKind, PageIssue, Speaker, ThreadStatus } from "@/lib/ai-ce
 // يرفض مفتاحاً ناقصاً في الإنجليزية (نفس نمط lost-sales-i18n).
 // ============================================================
 
+/** نصوص إجراء واحد: الزرّ، والتأكيد بما سيحدث، والنتيجة. ack: إقرارٌ يُؤشَّر قبل زرّ التأكيد. */
+export type ActionText = { label: string; title: string; lines: string[]; confirm: string; done: string; ack?: string };
+
 const AR = {
   title: "مركز الذكاء الاصطناعي",
   readOnly: "قراءة فقط",
   navLabel: "أقسام مركز الذكاء الاصطناعي",
   tabs: { overview: "نظرة عامة", inbox: "المحادثات", agents: "الوكيل والصفحات", activity: "سجل التشغيل" },
 
-  soon: "قريباً — يتطلب تفعيل مرحلة الأساس",
+  soon: "قريباً — غير متاح في هذه المرحلة",
   loading: "جارٍ التحميل",
+
+  act: {
+    cancel: "إلغاء",
+    working: "جارٍ التنفيذ",
+    agentGroup: "تشغيل الوكيل وإيقافه",
+    agentForbidden: "حسابك لا يملك تشغيل الوكيل أو إيقافه.",
+    agentUnavailable: "تعذّرت قراءة سجلّ الوكيل، فالتشغيل والإيقاف غير متاحين الآن.",
+    agentStoppedNote: "الوكيل لا يردّ على هذه الصفحة الآن، فلن يجيب في هذه المحادثة حتى يعود للعمل.",
+    employee: "الموظف",
+    pickEmployee: "اختر موظفاً",
+    unassign: "بلا إسناد",
+    hiddenEmployee: "الموظف الحالي (الاسم غير متاح لحسابك)",
+    namesLimited: "تظهر الأسماء المتاحة لحسابك فقط.",
+    start: {
+      label: "تشغيل الوكيل", title: "تشغيل الوكيل؟", confirm: "شغّل الوكيل",
+      lines: [
+        "سيبدأ الوكيل الردّ تلقائياً على الرسائل الجديدة في كل الصفحات الفعّالة.",
+        "الرسائل التي وصلت وهو متوقّف لا يجيبها، إلا إذا كتب الزبون من جديد.",
+      ],
+      ack: "أفهم أن الوكيل سيردّ على زبائن حقيقيين",
+      done: "الوكيل يعمل الآن، ويردّ على الرسائل الجديدة.",
+    } as ActionText,
+    stop: {
+      label: "إيقاف الوكيل", title: "إيقاف الوكيل؟", confirm: "أوقف الوكيل",
+      lines: [
+        "الرسائل الجديدة تبقى محفوظة هنا بلا ردّ آلي، في كل الصفحات.",
+        "قد يصل ردّ واحد كان قيد المعالجة.",
+        "أجيبوا الزبائن من صندوق الصفحة في Meta حتى يُشغَّل من جديد.",
+      ],
+      done: "توقّف الوكيل. الرسائل تُحفظ بلا ردّ آلي.",
+    } as ActionText,
+    take: {
+      label: "استلام المحادثة", title: "استلام المحادثة؟", confirm: "استلم المحادثة",
+      lines: [
+        "يتوقّف الوكيل عن الردّ في هذه المحادثة وحدها.",
+        "قد يصل الزبونَ ردّ واحد من الوكيل كان قيد المعالجة.",
+        "أجب الزبون من صندوق الصفحة في Meta: الإرسال من هنا غير متاح بعد.",
+      ],
+      done: "المحادثة بيدك الآن، ولن يردّ فيها الوكيل.",
+    } as ActionText,
+    takeFromHuman: {
+      label: "استلام المحادثة", title: "استلام المحادثة؟", confirm: "استلم المحادثة",
+      lines: [
+        "المحادثة بيد موظف أصلاً والوكيل لا يردّ فيها. ستُسجَّل باسمك بدلاً منه.",
+        "أجب الزبون من صندوق الصفحة في Meta: الإرسال من هنا غير متاح بعد.",
+      ],
+      done: "المحادثة بيدك الآن.",
+    } as ActionText,
+    giveBack: {
+      label: "إعادتها للوكيل", title: "إعادة المحادثة للوكيل؟", confirm: "أعدها للوكيل",
+      lines: ["يردّ الوكيل على الرسائل القادمة فقط، ولا يجيب ما وصل قبل الإعادة."],
+      done: "عادت المحادثة للوكيل.",
+    } as ActionText,
+    reopen: {
+      label: "إعادة فتحها", title: "إعادة فتح المحادثة؟", confirm: "أعد فتحها",
+      lines: ["تعود المحادثة للوكيل. يردّ على الرسائل القادمة فقط، ولا يجيب ما وصل قبل إعادة فتحها."],
+      done: "فُتحت المحادثة من جديد وعادت للوكيل.",
+    } as ActionText,
+    assign: {
+      label: "إسناد لموظف", title: "إسناد المحادثة", confirm: "احفظ الإسناد",
+      lines: [
+        "الإسناد وحده لا يوقف الوكيل. إن أردت أن يسكت، فاستلم المحادثة.",
+        "يصل الموظفَ إشعار، لكن مركز الذكاء لا يفتح إلا للمدير ومدير المتابعة ومدير التسويق. أخبره أين يردّ.",
+      ],
+      done: "حُفظ الإسناد.",
+    } as ActionText,
+    close: {
+      label: "إنهاء المحادثة", title: "إنهاء المحادثة؟", confirm: "أنهِ المحادثة",
+      lines: [
+        "لا يردّ الوكيل فيها بعد ذلك حتى يُعاد فتحها.",
+        "إن كتب الزبون بعدها تبقى رسالته محفوظة، وتظهر المحادثة «بلا ردّ مسجَّل».",
+      ],
+      done: "انتهت المحادثة.",
+    } as ActionText,
+    errors: {
+      signed_out: "انتهت جلستك. سجّل الدخول ثم أعد المحاولة.",
+      forbidden: "حسابك لا يملك هذا الإجراء. لم يتغيّر شيء.",
+      bad_input: "الطلب غير صحيح. حدّث الصفحة وأعد المحاولة.",
+      not_visible: "المحادثة غير موجودة أو خارج صلاحيتك. لم يتغيّر شيء.",
+      closed: "المحادثة منتهية. أعد فتحها أولاً.",
+      held_by_other: "المحادثة بيد موظف آخر. لم يتغيّر شيء.",
+      employee_inactive: "هذا الموظف لم يعد فعّالاً. اختر غيره.",
+      employee_out_of_team: "هذا الموظف خارج فريقك. اختر غيره.",
+      agent_missing: "لم يُعثر على الوكيل. لم يتغيّر شيء.",
+      not_installed: "هذا الإجراء غير مفعّل في قاعدة البيانات. لم يتغيّر شيء.",
+      busy: "قاعدة البيانات مشغولة ولم يتغيّر شيء. أعد المحاولة بعد قليل.",
+      not_applied: "لم تصل الحالة إلى المطلوب. راجع الحالة المعروضة قبل أن تعيد المحاولة.",
+      unknown: "انقطع الاتصال ولا نعرف إن تمّ الإجراء. حدّث الصفحة وراجع الحالة قبل أن تعيد المحاولة.",
+      failed: "لم يتمّ الإجراء. أعد المحاولة، وإن تكرّر فأبلغ مدير النظام.",
+    } as Record<ActionError, string>,
+  },
 
   overview: {
     title: "نظرة عامة",
@@ -81,7 +176,7 @@ const AR = {
     conversations: "المحادثات",
     conversationsPartial: "الأعداد من أحدث {n} محادثة.",
     controls: "التحكّم بالوكيل",
-    controlItems: { toggle: "تشغيل أو إيقاف", mode: "وضع الردّ بموافقة موظف", instructions: "تعديل التعليمات", knowledge: "تعديل المعرفة", page: "إضافة صفحة" },
+    controlItems: { mode: "وضع الردّ بموافقة موظف", instructions: "تعديل التعليمات", knowledge: "تعديل المعرفة", page: "إضافة صفحة" },
     issues: {
       no_integration: "بلا رمز صفحة: الوكيل لا يستطيع الإرسال",
       no_instagram: "بلا حساب إنستغرام مربوط",
@@ -134,8 +229,13 @@ const AR = {
     project: "المشروع",
     started: "بدأت",
     lastCustomer: "آخر رسالة من الزبون",
-    controls: { take: "استلام المحادثة", giveBack: "إعادتها للوكيل", close: "إنهاء المحادثة", send: "إرسال ردّ" },
+    send: "إرسال ردّ",
     controlsLabel: "إجراءات المحادثة",
+    wroteAfterClose: "كتب الزبون بعد إنهاء المحادثة ولم يُجب. أجبه من صندوق الصفحة في Meta، أو أعد فتحها ليردّ الوكيل على رسائله القادمة.",
+    assignee: "مُسندة إلى",
+    takenBy: "استلمها",
+    you: "أنت",
+    otherEmployee: "موظف آخر",
   },
 
   status: { bot: "بيد الوكيل", human: "بيد موظف", closed: "منتهية" } as Record<ThreadStatus, string>,
@@ -179,8 +279,99 @@ const EN: AiText = {
   navLabel: "AI Center sections",
   tabs: { overview: "Overview", inbox: "Conversations", agents: "Agent and pages", activity: "Activity log" },
 
-  soon: "Coming soon — requires the foundation phase",
+  soon: "Coming soon — not available in this phase",
   loading: "Loading",
+
+  act: {
+    cancel: "Cancel",
+    working: "Working",
+    agentGroup: "Start and stop the agent",
+    agentForbidden: "Your account cannot start or stop the agent.",
+    agentUnavailable: "The agent record could not be read, so starting and stopping are unavailable right now.",
+    agentStoppedNote: "The agent is not replying on this page right now, so it will not answer in this conversation until it is back on.",
+    employee: "Employee",
+    pickEmployee: "Choose an employee",
+    unassign: "Not assigned",
+    hiddenEmployee: "Current employee (the name is not available to your account)",
+    namesLimited: "Only names available to your account are listed.",
+    start: {
+      label: "Start the agent", title: "Start the agent?", confirm: "Start the agent",
+      lines: [
+        "The agent will start replying automatically to new messages on every active page.",
+        "It will not answer messages that arrived while it was stopped unless the customer writes again.",
+      ],
+      ack: "I understand the agent will reply to real customers",
+      done: "The agent is running and replies to new messages.",
+    },
+    stop: {
+      label: "Stop the agent", title: "Stop the agent?", confirm: "Stop the agent",
+      lines: [
+        "New messages stay saved here with no automatic reply, on every page.",
+        "One reply that was already being prepared may still arrive.",
+        "Answer customers from the page inbox in Meta until the agent is started again.",
+      ],
+      done: "The agent is stopped. Messages are saved with no automatic reply.",
+    },
+    take: {
+      label: "Take over", title: "Take over this conversation?", confirm: "Take over",
+      lines: [
+        "The agent stops replying in this conversation only.",
+        "One agent reply that was already being prepared may still reach the customer.",
+        "Answer the customer from the page inbox in Meta: sending from here is not available yet.",
+      ],
+      done: "The conversation is yours, and the agent will not reply in it.",
+    },
+    takeFromHuman: {
+      label: "Take over", title: "Take over this conversation?", confirm: "Take over",
+      lines: [
+        "An employee already has this conversation and the agent is not replying. It will be recorded under your name instead.",
+        "Answer the customer from the page inbox in Meta: sending from here is not available yet.",
+      ],
+      done: "The conversation is yours.",
+    },
+    giveBack: {
+      label: "Return to the agent", title: "Return this conversation to the agent?", confirm: "Return to the agent",
+      lines: ["The agent replies to upcoming messages only. It does not answer what arrived before the return."],
+      done: "The conversation is back with the agent.",
+    },
+    reopen: {
+      label: "Reopen", title: "Reopen this conversation?", confirm: "Reopen",
+      lines: ["The conversation returns to the agent. It replies to upcoming messages only, not to what arrived before reopening."],
+      done: "The conversation is open again and back with the agent.",
+    },
+    assign: {
+      label: "Assign to an employee", title: "Assign this conversation", confirm: "Save assignment",
+      lines: [
+        "Assigning does not stop the agent. To silence it, take over the conversation.",
+        "The employee gets a notification, but only admins, follow-up managers and the marketing manager can open the AI Center. Tell them where to reply.",
+      ],
+      done: "Assignment saved.",
+    },
+    close: {
+      label: "Close conversation", title: "Close this conversation?", confirm: "Close conversation",
+      lines: [
+        "The agent does not reply in it again until it is reopened.",
+        "If the customer writes afterwards, the message is saved and the conversation shows “No reply on record”.",
+      ],
+      done: "The conversation is closed.",
+    },
+    errors: {
+      signed_out: "Your session has ended. Sign in and try again.",
+      forbidden: "Your account cannot do this. Nothing changed.",
+      bad_input: "The request is not valid. Refresh the page and try again.",
+      not_visible: "The conversation does not exist or is outside your access. Nothing changed.",
+      closed: "The conversation is closed. Reopen it first.",
+      held_by_other: "Another employee has this conversation. Nothing changed.",
+      employee_inactive: "This employee is no longer active. Choose someone else.",
+      employee_out_of_team: "This employee is outside your team. Choose someone else.",
+      agent_missing: "The agent was not found. Nothing changed.",
+      not_installed: "This action is not enabled in the database. Nothing changed.",
+      busy: "The database is busy and nothing changed. Try again shortly.",
+      not_applied: "The state did not become what you asked for. Check the state shown before trying again.",
+      unknown: "The connection dropped and we don't know whether this went through. Refresh the page and check the state before trying again.",
+      failed: "The action did not go through. Try again, and tell the system admin if it keeps happening.",
+    },
+  },
 
   overview: {
     title: "Overview",
@@ -247,7 +438,7 @@ const EN: AiText = {
     conversations: "Conversations",
     conversationsPartial: "Counts come from the latest {n} conversations.",
     controls: "Agent controls",
-    controlItems: { toggle: "Start or stop", mode: "Employee-approved replies", instructions: "Edit instructions", knowledge: "Edit knowledge", page: "Add a page" },
+    controlItems: { mode: "Employee-approved replies", instructions: "Edit instructions", knowledge: "Edit knowledge", page: "Add a page" },
     issues: {
       no_integration: "No page token: the agent cannot send",
       no_instagram: "No Instagram account linked",
@@ -300,8 +491,13 @@ const EN: AiText = {
     project: "Project",
     started: "Started",
     lastCustomer: "Last customer message",
-    controls: { take: "Take over", giveBack: "Return to the agent", close: "Close conversation", send: "Send a reply" },
+    send: "Send a reply",
     controlsLabel: "Conversation actions",
+    wroteAfterClose: "The customer wrote after this conversation was closed and has not been answered. Reply from the page inbox in Meta, or reopen it so the agent answers their next messages.",
+    assignee: "Assigned to",
+    takenBy: "Taken over by",
+    you: "You",
+    otherEmployee: "Another employee",
   },
 
   status: { bot: "With the agent", human: "With an employee", closed: "Closed" },

@@ -23,13 +23,13 @@ export function ReadOnlyBadge({ locale, className = "" }: { locale: Locale; clas
   );
 }
 
-/** الشارة هنا للجوال؛ وعلى الأوسع مكانها شريط التنقّل */
-export function AiPageHead({ title, sub, locale }: { title: string; sub: string; locale: Locale }) {
+/** readOnly: شاشةٌ بلا إجراءات. الشارة هنا للجوال؛ وعلى الأوسع مكانها شريط التنقّل */
+export function AiPageHead({ title, sub, locale, readOnly = false }: { title: string; sub: string; locale: Locale; readOnly?: boolean }) {
   return (
     <header className="mb-6">
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-ink">{title}</h1>
-        <ReadOnlyBadge locale={locale} className="sm:hidden" />
+        {readOnly && <ReadOnlyBadge locale={locale} className="sm:hidden" />}
       </div>
       <p className="mt-1 max-w-3xl text-sm text-ink-secondary">{sub}</p>
     </header>

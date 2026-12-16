@@ -1,4 +1,5 @@
 import { cache } from "react";
+import { getCurrentUser, isAdmin } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
 import {
   INBOX_PAGE_SIZE, THREAD_MESSAGES_LIMIT, likePattern,
@@ -13,12 +14,13 @@ import {
 // سياساتها هي: ما لا يراه المستخدم يعود غائباً فيُقال «غير متاح».
 //
 // • لا كتابة ولا rpc في هذا الملف (يحرسه ai-center-readonly.test.ts).
+//   الإجراءات في src/app/dashboard/ai/actions.ts وحده.
 // • الخطأ يُعاد ولا يُبتلع: «لا بيانات» و«تعذّرت القراءة» شيئان مختلفان.
 // • user_ref (معرّف الزبون عند Meta) لا يُطلب: لا حاجة للعرض به.
 // ============================================================
 
 const THREAD_COLS =
-  "id, platform, page_id, user_name, status, project_id, lead_intake_id, client_id, last_user_msg_at, last_bot_msg_at, handed_off_at, created_at";
+  "id, platform, page_id, user_name, status, project_id, lead_intake_id, client_id, last_user_msg_at, last_bot_msg_at, handed_off_at, created_at, assigned_employee_id, taken_over_by, closed_at";
 // آخر رسالة لكل محادثة في الطلب نفسه (order + limit على الجدول المضمَّن)
 const LAST = "last:social_agent_messages(direction, model, body, created_at)";
 const LAST_FIRST = { referencedTable: "last", ascending: false } as const;
@@ -145,6 +147,37 @@ export async function getEmployeeNames(ids: (string | null)[]): Promise<Map<stri
   const { data } = await supabase.from("employees").select("id, full_name").in("id", unique);
   return new Map((data ?? []).map((e) => [e.id as string, e.full_name as string]));
 }
+
+/** الموظفون الفعّالون المتاحون لصاحب الجلسة — لقائمة الإسناد */
+export async function getActiveEmployees(): Promise<{ id: string; name: string }[]> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("employees").select("id, full_name").eq("status", "active").order("full_name");
+  return (data ?? []).map((e) => ({ id: e.id as string, name: e.full_name as string }));
+}
+
+// ===== الوكيل والصلاحية (237) =====
+
+/** سجلّ الوكيل — لمعرّفه وحده. حالته تُقرأ من enabled: هو ما يقرؤه الوكيل فعلاً. */
+export async function getAgentId(): Promise<string | null> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("ai_agents").select("id").eq("code", "social-main").maybeSingle();
+  return (data?.id as string | undefined) ?? null;
+}
+
+/**
+ * من يُعرض له زرّ التشغيل والإيقاف: مرآة has_permission('ai_agents','update').
+ * المدير، ثم ما يملكه رمز الدور في role_permissions. القاعدة تفحصه ثانيةً.
+ */
+export const canSwitchAgent = cache(async (): Promise<boolean> => {
+  if (await isAdmin()) return true;
+  const user = await getCurrentUser();
+  if (!user) return false;
+  const supabase = await createClient();
+  const { data: me } = await supabase.from("profiles").select("role_code").eq("id", user.id).maybeSingle();
+  if (!me?.role_code) return false;
+  const { data } = await supabase.from("role_permissions").select("actions").eq("role_code", me.role_code).eq("module", "ai_agents").maybeSingle();
+  return ((data?.actions ?? []) as string[]).includes("update");
+});
 
 export type LinkedCrm = {
   client: { id: string; name: string; stage: string | null } | null;

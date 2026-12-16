@@ -5,22 +5,25 @@ import { tValue } from "@/lib/i18n/values";
 import { fill, fmtNumber } from "@/lib/dashboard/format";
 import { EmptyState } from "@/components/dashboard/ui";
 import { ErrorState } from "@/components/dashboard/states";
+import { ThreadControls } from "@/components/ai-center/controls";
 import { PendingArea, PendingForm, PendingLink } from "@/components/ai-center/pending-nav";
 import Conversation from "@/components/ai-center/conversation";
 import { ConversationSkeleton, CustomerSkeleton, INBOX_GRID, PANE_GRID, ThreadListSkeleton, ThreadPaneSkeleton } from "@/components/ai-center/skeletons";
 import ScrollToLatest from "@/components/ai-center/scroll-to-latest";
 import ThreadList from "@/components/ai-center/thread-list";
-import { AiPageHead, AwaitingTag, ComingSoon, FilterChip, Icon, ReadOnlyBadge, ThreadStatusTag, fullTime, listSep, platformLabel } from "@/components/ai-center/ui";
+import { AiPageHead, AwaitingTag, ComingSoon, FilterChip, Icon, ThreadStatusTag, fullTime, listSep, platformLabel } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
 import {
   INBOX_PAGE_SIZE, PLATFORMS, THREAD_MESSAGES_LIMIT, THREAD_STATUSES, agentStateByPage, awaitingReply, inboxHref, parseInboxFilters, parseSettings,
   toChatMessages, type InboxFilters, type PageRow, type SearchParams,
 } from "@/lib/ai-center";
-import { getInboxThreads, getLinkedCrm, getPages, getProjectNames, getSettings, getThread, getThreadMessages } from "@/lib/ai-center-server";
+import { getCurrentUser } from "@/lib/auth";
+import { getActiveEmployees, getEmployeeNames, getInboxThreads, getLinkedCrm, getPages, getProjectNames, getSettings, getThread, getThreadMessages } from "@/lib/ai-center-server";
 
 // ============================================================
-// صندوق المحادثات — قراءة فقط. الحالة كلّها في الرابط: المرشّحات والصفحة
+// صندوق المحادثات — قراءةٌ، وإجراءات المحادثة المفتوحة (ThreadControls).
+// لا إرسال لزبون من هنا. الحالة كلّها في الرابط: المرشّحات والصفحة
 // والمحادثة المفتوحة. على الجوال تظهر القائمة أو المحادثة، لا الاثنتان.
 //
 // الصفحة نفسها لا تنتظر شيئاً: القائمة والمحادثة وبطاقة العميل تبدأ معاً
@@ -75,7 +78,6 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
                 <PendingLink href={inboxHref(f, { threadId: null })} kind="back" className="dash-focus inline-flex items-center gap-1 rounded py-1 text-sm font-semibold text-brand-700">
                   <Icon name="arrow_back" className="text-[18px] rtl:-scale-x-100" />{i.back}
                 </PendingLink>
-                <ReadOnlyBadge locale={locale} className="sm:hidden" />
               </div>
               <div className={PANE_GRID}>
                 <Suspense key={`c:${f.threadId}`} fallback={<ConversationSkeleton label={x.loading} />}>
@@ -174,13 +176,15 @@ function InboxPager({ f, total, shown, locale }: { f: InboxFilters; total: numbe
 async function ConversationPane({ id, locale, now }: { id: string; locale: Locale; now: Date }) {
   const x = aiText(locale);
   const i = x.inbox;
-  const [thread, messages, pages, settings] = await Promise.all([getThread(id), getThreadMessages(id), getPages(), getSettings()]);
+  const [thread, messages, pages, settings, user, people] = await Promise.all([
+    getThread(id), getThreadMessages(id), getPages(), getSettings(), getCurrentUser(), getActiveEmployees(),
+  ]);
   if (thread.error) return <ErrorState detail={thread.error} />;
   if (!thread.data) return <div className="dash-card"><EmptyState icon="search_off" title={i.notFound} hint={i.notFoundHint} /></div>;
 
   const t = { ...thread.data, last: messages.data[0] ?? null };
   const agent = agentStateByPage(pages.data, parseSettings(settings.data).state)(t.page_id);
-  const c = i.controls;
+  const waiting = awaitingReply(t, now);
   return (
     <section aria-label={t.user_name || i.unnamed} className="dash-card overflow-hidden">
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-3">
@@ -188,7 +192,7 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
           <h2 className="truncate text-base font-bold text-ink"><bdi>{t.user_name || i.unnamed}</bdi></h2>
           <p className="text-xs text-ink-muted">{platformLabel(t.platform, locale)}{listSep(locale)}<bdi>{brandNames(pages.data).get(t.page_id) ?? t.page_id}</bdi></p>
         </div>
-        {awaitingReply(t, now) && <AwaitingTag status={t.status} agent={agent} locale={locale} />}
+        {waiting && <AwaitingTag status={t.status} agent={agent} locale={locale} />}
         <ThreadStatusTag status={t.status} agent={agent} locale={locale} />
       </header>
       {messages.error ? <ErrorState compact detail={messages.error} />
@@ -200,10 +204,12 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
             <ScrollToLatest />
           </>
         )}
-      <ComingSoon className="border-t border-line px-4 py-3" label={i.controlsLabel} locale={locale} items={[
-        { icon: "pan_tool", label: c.take }, { icon: "smart_toy", label: c.giveBack },
-        { icon: "done_all", label: c.close }, { icon: "send", label: c.send },
-      ]} />
+      <div className="border-t border-line px-4 py-3">
+        {t.status === "closed" && waiting && <p className="mb-3 text-[13px] font-medium text-danger-700">{i.wroteAfterClose}</p>}
+        <ThreadControls threadId={t.id} status={t.status} mine={!!user && t.taken_over_by === user.id} assignedId={t.assigned_employee_id ?? null}
+          agentStopped={agent === "off"} people={people} locale={locale} />
+        <ComingSoon className="mt-3" label={i.send} locale={locale} items={[{ icon: "send", label: i.send }]} />
+      </div>
     </section>
   );
 }
@@ -212,10 +218,13 @@ async function CustomerPanel({ id, locale }: { id: string; locale: Locale }) {
   const i = aiText(locale).inbox;
   const { data: t } = await getThread(id);
   if (!t) return null; // الخطأ أو «غير موجودة» يقوله لوح المحادثة
-  const [crm, projects] = await Promise.all([getLinkedCrm(t), getProjectNames([t.project_id])]);
+  const assigned = t.assigned_employee_id ?? null;
+  const [crm, projects, names, user] = await Promise.all([getLinkedCrm(t), getProjectNames([t.project_id]), getEmployeeNames([assigned]), getCurrentUser()]);
   const rows: [string, React.ReactNode][] = [];
   // تاريخٌ كامل دائماً: النسبيّ ينقلب تاريخاً بعد أسبوع فتختلف البطاقات
   const at = (iso: string) => <time dateTime={iso}>{fullTime(iso, locale)}</time>;
+  if (t.status === "human" && t.taken_over_by) rows.push([i.takenBy, t.taken_over_by === user?.id ? i.you : i.otherEmployee]);
+  if (assigned) rows.push([i.assignee, <bdi key="a">{names.get(assigned) ?? aiText(locale).agent.nameHidden}</bdi>]);
   if (crm.client?.stage) rows.push([i.stage, tValue(crm.client.stage, locale)]);
   if (crm.intake) rows.push([i.intake, tValue(crm.intake.status, locale)]);
   if (t.handed_off_at) rows.push([i.savedAt, at(t.handed_off_at)]);

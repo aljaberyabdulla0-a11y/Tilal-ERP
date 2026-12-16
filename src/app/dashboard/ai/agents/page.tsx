@@ -2,19 +2,23 @@ import { getI18n } from "@/lib/i18n/server";
 import { fill, fmtNumber } from "@/lib/dashboard/format";
 import { Card, DashboardSection, EmptyState } from "@/components/dashboard/ui";
 import { ErrorState } from "@/components/dashboard/states";
+import { AgentSwitch } from "@/components/ai-center/controls";
 import { AgentStateTag, AiPageHead, ComingSoon, Icon, When, listSep } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
 import { lastAgentReplyAt, pageIssues, pageReplying, parseSettings, threadsPerPage, type AgentState, type PageRow } from "@/lib/ai-center";
-import { SUMMARY_LIMIT, getEmployeeNames, getPages, getProjectNames, getRecentThreads, getSettings } from "@/lib/ai-center-server";
+import { SUMMARY_LIMIT, canSwitchAgent, getAgentId, getEmployeeNames, getPages, getProjectNames, getRecentThreads, getSettings } from "@/lib/ai-center-server";
 
-// حالة الوكيل والصفحات المعرّفة — كما هي في القاعدة الآن. لا تعديل من هنا.
+// حالة الوكيل والصفحات المعرّفة — كما هي في القاعدة الآن. يُغيَّر منها هنا
+// التشغيل والإيقاف وحدهما، لمن تسمح له القاعدة.
 export default async function AiAgentsPage() {
   const { locale } = getI18n();
   const x = aiText(locale);
   const a = x.agent;
   const now = new Date();
-  const [settings, pages, threads] = await Promise.all([getSettings(), getPages(), getRecentThreads()]);
+  const [settings, pages, threads, agentId, canSwitch] = await Promise.all([
+    getSettings(), getPages(), getRecentThreads(), getAgentId(), canSwitchAgent(),
+  ]);
   const config = parseSettings(settings.data);
   const [projects, employees] = await Promise.all([
     getProjectNames(pages.data.flatMap((p) => [...(p.project_ids ?? []), p.default_project_id])),
@@ -49,9 +53,14 @@ export default async function AiAgentsPage() {
                 <Fact label={a.lastReply}>{threads.error ? "—" : lastReply ? <When iso={lastReply} locale={locale} now={now} /> : a.noReplyYet}</Fact>
               </dl>
             )}
+            {config.state !== "unknown" && (
+              <div className="mt-5 border-t border-line pt-4">
+                {canSwitch && agentId ? <AgentSwitch agentId={agentId} running={config.state === "on"} locale={locale} />
+                  : <p className="text-[13px] text-ink-secondary">{canSwitch ? x.act.agentUnavailable : x.act.agentForbidden}</p>}
+              </div>
+            )}
             <ComingSoon className="mt-5 border-t border-line pt-4" label={a.controls} locale={locale} items={[
-              { icon: "power_settings_new", label: c.toggle }, { icon: "approval", label: c.mode },
-              { icon: "edit_note", label: c.instructions }, { icon: "menu_book", label: c.knowledge }, { icon: "add_circle", label: c.page },
+              { icon: "approval", label: c.mode }, { icon: "edit_note", label: c.instructions }, { icon: "menu_book", label: c.knowledge }, { icon: "add_circle", label: c.page },
             ]} />
           </Card>
         )}

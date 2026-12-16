@@ -2,6 +2,7 @@ import { createElement as h } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import ActivityList from "./activity-list";
+import { AgentSwitch, ConfirmDialog, ThreadControls } from "./controls";
 import Conversation from "./conversation";
 import { PendingArea, PendingBar, PendingContext, PendingForm, PendingLink, type PendingKind } from "./pending-nav";
 import { ActivitySkeleton, ThreadListSkeleton, ThreadPaneSkeleton } from "./skeletons";
@@ -15,6 +16,9 @@ vi.mock("next/link", () => ({
     h("a", { href, "data-prefetch": String(prefetch), ...p }, children),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {} }) }));
+// الأزرار هنا تُرسم فقط. نداء أي إجراء من هذا الملفّ خطأ.
+const server = vi.hoisted(() => { const fail = () => { throw new Error("نداء إجراء أثناء الرسم"); }; return { setAgentState: fail, takeOverThread: fail, releaseThread: fail, assignThread: fail, closeThread: fail }; });
+vi.mock("@/app/dashboard/ai/actions", () => server);
 
 const NOW = new Date("2026-12-16T12:00:00Z");
 const ago = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
@@ -40,7 +44,65 @@ describe("ComingSoon", () => {
     expect(html).not.toContain("title=");
   });
   it("العبارة العربية كما طُلبت", () => {
-    expect(aiText("ar").soon).toBe("قريباً — يتطلب تفعيل مرحلة الأساس");
+    expect(aiText("ar").soon).toBe("قريباً — غير متاح في هذه المرحلة");
+  });
+});
+
+describe("أزرار التحكّم", () => {
+  const controls = (p: Partial<Parameters<typeof ThreadControls>[0]> = {}, locale: "ar" | "en" = "ar") =>
+    render(h(ThreadControls, { threadId: "t1", status: "bot", mine: false, assignedId: null, agentStopped: false, people: [], locale, ...p }));
+  const buttons = (html: string) => Array.from(html.matchAll(/<button[^>]*>.*?<\/span>([^<]*)<\/button>/g)).map((x) => x[1]);
+  const act = aiText("ar").act;
+
+  it("الأزرار حسب حالة المحادثة", () => {
+    expect(buttons(controls())).toEqual([act.take.label, act.assign.label, act.close.label]);
+    expect(buttons(controls({ status: "human", mine: true }))).toEqual([act.giveBack.label, act.assign.label, act.close.label]);
+    expect(buttons(controls({ status: "human" }))[0]).toBe(act.takeFromHuman.label);
+    expect(buttons(controls({ status: "closed" }))).toEqual([act.reopen.label]);
+    expect(buttons(controls({ status: "new_state" }))).toEqual([]);
+  });
+  it("زرٌّ واحد: إيقاف حين يعمل، وتشغيل حين يتوقّف", () => {
+    const sw = (running: boolean) => buttons(render(h(AgentSwitch, { agentId: "a", running, locale: "ar" })));
+    expect(sw(true)).toEqual([act.stop.label]);
+    expect(sw(false)).toEqual([act.start.label]);
+  });
+  it("قبل النقر: لا نافذة ولا نموذج، وكل زرّ يُعلن أنه يفتح تأكيداً", () => {
+    const html = controls();
+    expect(html).not.toMatch(/<dialog|<form|<a /);
+    expect(html.match(/<button type="button"/g)).toHaveLength(3);
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(3);
+  });
+  it("بالإنجليزية بلا نصّ عربي", () => {
+    for (const status of ["bot", "human", "closed"]) expect(controls({ status }, "en")).not.toMatch(/[\u0600-\u06FF]/);
+  });
+
+  const dialog = (key: "start" | "stop" | "take" | "assign", o: object = {}, locale: "ar" | "en" = "ar") =>
+    render(h(ConfirmDialog, { item: { key, icon: "x", text: aiText(locale).act[key], run: server.closeThread, ...o }, busy: false, locale, onCancel: () => {}, onConfirm: () => {} }));
+  const confirmTag = (html: string) => (html.match(/<button[^>]*>/g) ?? []).at(-1);
+
+  it("التشغيل: زرّ التأكيد معطّل حتى يُؤشَّر الإقرار", () => {
+    const html = dialog("start");
+    expect(html).toContain(act.start.lines[0]);
+    expect(html).toContain('type="checkbox"');
+    expect(html).not.toContain("checked=");
+    expect(confirmTag(html)).toContain('disabled=""');
+  });
+  it("الإيقاف والاستلام: تأكيدٌ بشرحه، بلا إقرارٍ إضافي", () => {
+    for (const key of ["stop", "take"] as const) {
+      const html = dialog(key);
+      for (const l of act[key].lines) expect(html).toContain(l);
+      expect(html).not.toContain("checkbox");
+      expect(confirmTag(html)).not.toContain("disabled=");
+    }
+  });
+  it("الإسناد بلا تغيير: التأكيد معطّل", () => {
+    expect(confirmTag(dialog("assign", { blocked: true }))).toContain('disabled=""');
+  });
+  it("لكل رمز خطأٍ نصٌّ باللغتين", () => {
+    for (const k of Object.keys(act.errors) as (keyof typeof act.errors)[]) {
+      expect(act.errors[k], k).toMatch(/[\u0600-\u06FF]/);
+      expect(aiText("en").act.errors[k], k).toMatch(/^[^\u0600-\u06FF]+$/);
+    }
   });
 });
 

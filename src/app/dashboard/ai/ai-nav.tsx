@@ -41,7 +41,7 @@ export default function AiNav() {
           );
         })}
       </nav>
-      <ReadOnlyBadge locale={locale} className="hidden sm:inline-flex" />
+      {(pathname === B || pathname.startsWith(`${B}/activity`)) && <ReadOnlyBadge locale={locale} className="hidden sm:inline-flex" />}
       <PendingBar label={x.loading} />
     </div>
   );

@@ -4,13 +4,14 @@ import { canManageLeadIntake } from "@/lib/auth";
 import AiNav from "./ai-nav";
 
 // ============================================================
-// مركز الذكاء الاصطناعي — الحارس والتنقّل. النسخة الأولى: قراءة فقط.
+// مركز الذكاء الاصطناعي — الحارس والتنقّل.
 //
 // يدخله من تسمح له القاعدة بجداول وكيل الرسائل (can_manage_lead_intake):
 // المدير ومدير المتابعة ومدير التسويق. والحارس عرضٌ فقط: RLS هي التي تمنع.
 //
-// كل صفحة هنا مكوّن خادم يقرأ بجلسة المستخدم. لا كتابة ولا rpc ولا مسار
-// API ولا اتصال بـMeta — يحرس ذلك src/lib/ai-center-readonly.test.ts.
+// كل صفحة هنا مكوّن خادم يقرأ بجلسة المستخدم. الكتابة في actions.ts وحده،
+// بخمس دوالّ من 237. لا مسار API ولا اتصال بـMeta — يحرس ذلك
+// src/lib/ai-center-readonly.test.ts.
 // ============================================================
 export default async function AiCenterLayout({ children }: { children: React.ReactNode }) {
   if (!(await canManageLeadIntake())) redirect("/dashboard");

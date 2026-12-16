@@ -85,6 +85,13 @@ describe("awaitingReply", () => {
     expect(awaitingReply(thread({ status: "human", last_user_msg_at: ago(600) }), NOW)).toBe(false);
     expect(awaitingReply(thread({ status: "closed", last_user_msg_at: ago(600), last: last({ created_at: ago(600) }) }), NOW)).toBe(false);
   });
+  it("المنتهية: تنتظر فقط إن كتب الزبون بعد إنهائها", () => {
+    const closed = (p: Partial<ThreadRow>) => thread({ status: "closed", closed_at: ago(60), ...p });
+    expect(awaitingReply(closed({ last_user_msg_at: ago(30) }), NOW)).toBe(true);
+    expect(awaitingReply(closed({ last_user_msg_at: ago(2) }), NOW)).toBe(false);
+    expect(awaitingReply(closed({ last_user_msg_at: ago(90) }), NOW)).toBe(false);
+    expect(awaitingReply(closed({ closed_at: null, last_user_msg_at: ago(30) }), NOW)).toBe(false);
+  });
   it("محادثة موظف: تنتظر حين تكون آخر رسالة محفوظة من الزبون", () => {
     const human = (p: Partial<LastMessage>) => thread({ status: "human", last_user_msg_at: ago(600), last: last(p) });
     expect(awaitingReply(human({ created_at: ago(600) }), NOW)).toBe(true);

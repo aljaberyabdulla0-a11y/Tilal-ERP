@@ -67,6 +67,7 @@ const en: Dictionary = {
     roleBroker: "Broker company",
     roleMarketing: "Marketing",
     marketing: "Marketing",
+    aiCenter: "AI Center",
     roleViewer: "Viewer",
     roleEmployee: "Employee",
     language: "Language",

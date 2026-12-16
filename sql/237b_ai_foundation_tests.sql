@@ -48,6 +48,7 @@ declare
   v_page text := 'test-page-237b';
   v_agent uuid; tA uuid; tB uuid; tC uuid; tD uuid; v_intake uuid; v_msg uuid;
   v_enabled_before jsonb;
+  v_key boolean; v_st text; v_md text; v_was boolean; v_act text;
 begin
   -- ===================================================== T1 البنية والبذرة
   select id into v_agent from public.ai_agents where code = 'social-main';
@@ -328,6 +329,78 @@ begin
   perform pg_temp.as_owner();
   if (select status from public.ai_agents where id = v_agent) <> 'paused' then f := f || 'T7.11 مدير النظام'::text; end if;
 
+  -- ===================================================== T10 المفتاح الفعلي وai_agents لا يتعارضان بعد أي نداء
+  -- الوكيل يعمل ما لم تكن القيمة false حرفياً (social-agent: settings.enabled === false)
+  -- (أ) الحالة الواقعية: شُغّل المفتاح مباشرةً والجدول يقول stopped ⇒ الإيقاف يوقف فعلاً
+  update public.ai_agents set status = 'stopped', mode = 'autonomous' where id = v_agent;
+  update public.social_agent_settings set value = 'true' where key = 'enabled';
+  perform pg_temp.as_user(u_mkt);
+  v := public.ai_agent_set_state(v_agent, 'stopped', 'إيقاف بعد تغيير مباشر');
+  perform pg_temp.as_owner();
+  if (select value from public.social_agent_settings where key = 'enabled') <> 'false'::jsonb then
+    f := f || 'T10.1 الإيقاف لم يغيّر enabled والوكيل ما زال يردّ'::text;
+  end if;
+  if (v ->> 'runtime_enabled')::boolean or v ->> 'status' <> 'stopped' then f := f || 'T10.2 النتيجة الراجعة'::text; end if;
+  select count(*) into n from public.ai_activity_log
+   where agent_id = v_agent and event_type = 'AGENT_STOPPED' and actor_user_id = u_mkt
+     and metadata ->> 'from' = 'running' and metadata ->> 'drift_fixed' = 'true';
+  if n <> 1 then f := f || format('T10.3 حدث الإيقاف بعد التعارض: %s', n); end if;
+
+  -- (ب) قيمة ليست منطقية: الوكيل يعدّها تشغيلاً، فالإيقاف يكتب false
+  update public.social_agent_settings set value = '"false"' where key = 'enabled';
+  perform pg_temp.as_user(u_mkt);
+  v := public.ai_agent_set_state(v_agent, 'stopped');
+  perform pg_temp.as_owner();
+  if (select value from public.social_agent_settings where key = 'enabled') <> 'false'::jsonb then f := f || 'T10.4 قيمة نصّية'::text; end if;
+
+  -- (ج) تشغيل ⇒ إيقاف ⇒ إعادة تشغيل ⇒ إيقاف مؤقّت ⇒ استئناف، مع إيقاف مباشر في الوسط
+  foreach v_act in array array['running', 'stopped', 'running', 'DIRECT_OFF', 'running', 'paused', 'running', 'stopped'] loop
+    if v_act = 'DIRECT_OFF' then
+      update public.social_agent_settings set value = 'false' where key = 'enabled';
+      continue;
+    end if;
+    perform pg_temp.as_user(u_mkt);
+    v := public.ai_agent_set_state(v_agent, v_act);
+    perform pg_temp.as_owner();
+    select a.status, (select s2.value is distinct from 'false'::jsonb from public.social_agent_settings s2 where s2.key = 'enabled')
+      into v_st, v_key from public.ai_agents a where a.id = v_agent;
+    if v_st <> v_act or v_key <> (v_act = 'running') or (v ->> 'runtime_enabled')::boolean <> v_key then
+      f := f || format('T10.5 %s ⇒ status=%s enabled=%s', v_act, v_st, v_key);
+    end if;
+  end loop;
+
+  -- (د) كل الحالات: 3 حالات × وضعان × مفتاحان × 5 نداءات = 60
+  n2 := 0;
+  for r in select st, md, k, act
+             from unnest(array['running', 'paused', 'stopped']) st, unnest(array['autonomous', 'manual']) md,
+                  unnest(array[true, false]) k, unnest(array['running', 'paused', 'stopped', 'autonomous', 'manual']) act loop
+    n2 := n2 + 1;
+    update public.ai_agents set status = r.st, mode = r.md where id = v_agent;
+    update public.social_agent_settings set value = to_jsonb(r.k) where key = 'enabled';
+    perform pg_temp.as_user(u_mkt);
+    if r.act in ('autonomous', 'manual') then v := public.ai_agent_set_mode(v_agent, r.act);
+    else v := public.ai_agent_set_state(v_agent, r.act); end if;
+    perform pg_temp.as_owner();
+    select a.status, a.mode, (select s2.value is distinct from 'false'::jsonb from public.social_agent_settings s2 where s2.key = 'enabled')
+      into v_st, v_md, v_key from public.ai_agents a where a.id = v_agent;
+    s := format('%s/%s/enabled=%s + %s ⇒ %s/%s/enabled=%s', r.st, r.md, r.k, r.act, v_st, v_md, v_key);
+    if v_key <> (v_st = 'running' and v_md = 'autonomous') then f := f || ('T10.6 تعارض: ' || s); end if;
+    if (v ->> 'runtime_enabled')::boolean <> v_key then f := f || ('T10.7 النتيجة الراجعة: ' || s); end if;
+    if r.act not in (v_st, v_md) then f := f || ('T10.8 لم يُنفَّذ الطلب: ' || s); end if;
+    if r.act in ('paused', 'stopped', 'manual') and v_key then f := f || ('T10.9 ما زال يردّ: ' || s); end if;
+    -- تغيير الوضع لا يشغّل وكيلاً متوقّفاً (إلا استئناف running/manual إلى autonomous، وهو المقصود منه)
+    v_was := r.k or (r.st = 'running' and r.md = 'manual');
+    if r.act = 'autonomous' and v_key and not v_was then f := f || ('T10.10 الوضع شغّل الوكيل: ' || s); end if;
+    -- النداء نفسه مرّة ثانية: بلا أثر وبلا حدث
+    select count(*) into n from public.ai_activity_log where agent_id = v_agent;
+    perform pg_temp.as_user(u_mkt);
+    if r.act in ('autonomous', 'manual') then v := public.ai_agent_set_mode(v_agent, r.act);
+    else v := public.ai_agent_set_state(v_agent, r.act); end if;
+    perform pg_temp.as_owner();
+    if (select count(*) from public.ai_activity_log where agent_id = v_agent) <> n then f := f || ('T10.11 التكرار سجّل حدثاً: ' || s); end if;
+  end loop;
+  if n2 <> 60 then f := f || format('T10.12 عدد الحالات %s', n2); end if;
+
   -- ===================================================== T8 لا كتابة مباشرة من الواجهة
   perform pg_temp.as_user(u_mkt);
   update public.social_agent_threads set status = 'closed' where id = tA;
@@ -355,7 +428,7 @@ begin
 
   -- =====================================================
   if cardinality(f) = 0 then
-    raise exception 'ROLLBACK_OK | T1–T9 (structure, v5 write path, fail-safe triggers, append-only, scoped RLS ×8 roles, takeover/release/assign/close, agent control → v5 switch, no direct writes, knowledge/config audit)';
+    raise exception 'ROLLBACK_OK | T1–T10 (structure, v5 write path, fail-safe triggers, append-only, scoped RLS ×8 roles, takeover/release/assign/close, agent control → v5 switch, switch/table drift ×60, no direct writes, knowledge/config audit)';
   else
     raise exception 'FAILED | %', array_to_string(f, ' ; ');
   end if;

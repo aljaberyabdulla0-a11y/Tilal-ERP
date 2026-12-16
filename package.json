@@ -13,6 +13,7 @@
     "test:sql237": "node sql/isolated/run-237.mjs",
     "test:sql246": "node sql/isolated/run-246.mjs",
     "test:sql247": "node sql/isolated/run-247.mjs",
+    "test:sql249": "node sql/isolated/run-249.mjs",
     "test:dashboard-load": "vitest run --config vitest.dashboard.config.ts"
   },
   "dependencies": {

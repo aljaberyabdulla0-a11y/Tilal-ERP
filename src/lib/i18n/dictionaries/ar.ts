@@ -66,6 +66,7 @@ const ar = {
     roleBroker: "شركة وسيطة",
     roleMarketing: "تسويق",
     marketing: "التسويق",
+    aiCenter: "مركز الذكاء الاصطناعي",
     roleViewer: "مُطالِع",
     roleEmployee: "موظف",
     language: "اللغة",

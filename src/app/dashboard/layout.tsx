@@ -1,4 +1,4 @@
-import { canSeeBrokers, getCurrentUser, getMyMktRole, getUserRole, isAccountActive, seesQualityControl } from "@/lib/auth";
+import { canManageLeadIntake, canSeeBrokers, getCurrentUser, getMyMktRole, getUserRole, isAccountActive, seesQualityControl } from "@/lib/auth";
 import { getT } from "@/lib/i18n/server";
 import AppShell, { NavItem } from "./app-shell";
 import type { PaletteAction } from "@/components/dashboard/command-palette";
@@ -74,13 +74,14 @@ export default async function DashboardLayout({
   children: React.ReactNode;
 }) {
   // الثلاثة مخزّنة لكل طلب، فلا تكلّف رحلات شبكة إضافية
-  const [user, role, active, mktRole, seesBrokers, seesQuality] = await Promise.all([
+  const [user, role, active, mktRole, seesBrokers, seesQuality, seesAiCenter] = await Promise.all([
     getCurrentUser(),
     getUserRole(),
     isAccountActive(),
     getMyMktRole(),
     canSeeBrokers(),
     seesQualityControl(),
+    canManageLeadIntake(),
   ]);
   const t = getT();
 
@@ -135,6 +136,12 @@ export default async function DashboardLayout({
     href: "/dashboard/marketing", label: t.nav.marketing, icon: "campaign", prefixes: ["/dashboard/marketing"],
   };
   const seesMarketing = admin || mktRole !== null;
+
+  // مركز الذكاء الاصطناعي: قراءة فقط، لمن تسمح له القاعدة بجداول الوكيل
+  // (المدير ومدير المتابعة ومدير التسويق) — يطابق can_manage_lead_intake().
+  const aiNav: NavItem[] = seesAiCenter
+    ? [{ href: "/dashboard/ai", label: t.nav.aiCenter, icon: "smart_toy", prefixes: ["/dashboard/ai"] }]
+    : [];
 
   // ============================================================
   // الشركة الوسيطة: قائمة مستقلة تماماً.
@@ -198,6 +205,7 @@ export default async function DashboardLayout({
     const readOnlyNav: NavItem[] = [
       { href: "/dashboard", label: t.nav.dashboard, icon: "dashboard", prefixes: ["/dashboard"], exact: true },
       marketingNav,
+      ...aiNav,
       {
         // التسويق يدخل على «نظرة»: لا شاشات أشخاص في قائمته (092)
         href: marketing ? "/dashboard/crm/overview" : "/dashboard/crm",
@@ -291,6 +299,7 @@ export default async function DashboardLayout({
 
     // التسويق: للمدير ولمن ضُمّ إلى فريق التسويق
     ...(seesMarketing ? [marketingNav] : []),
+    ...aiNav,
 
     // ضبط الجودة (sql/230): للمدير العام ولأعضاء فريق المراجعة — العضوية علاقة لا دور
     ...(seesQuality

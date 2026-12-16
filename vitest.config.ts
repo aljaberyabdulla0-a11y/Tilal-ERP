@@ -8,6 +8,8 @@ import path from "node:path";
 // ============================================================
 export default defineConfig({
   resolve: { alias: { "@": path.resolve(__dirname, "src") } },
+  // tsconfig يترك JSX لـNext؛ اختبارات المكوّنات تحتاجه مترجَماً
+  esbuild: { jsx: "automatic" },
   test: {
     include: ["src/**/*.test.ts"],
     environment: "node",

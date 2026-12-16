@@ -343,6 +343,8 @@ export type AgentState = "on" | "off" | "unknown";
 
 export type AgentConfig = {
   state: AgentState;
+  /** يعمل ولا يرسل: كل ردّ مسودّة تنتظر موافقة موظف */
+  review: boolean;
   model: string | null;
   maxHistory: number | null;
   handoffEmployeeId: string | null;
@@ -356,9 +358,12 @@ export type AgentConfig = {
 export function parseSettings(rows: SettingRow[]): AgentConfig {
   const m = new Map(rows.map((r) => [r.key, r.value]));
   const str = (k: string) => (typeof m.get(k) === "string" && m.get(k) ? (m.get(k) as string) : null);
+  // 252: في وضع الموافقة enabled=false وreview=true معاً — يعمل، ويكتب مسودّات
+  const review = m.get("enabled") === false && m.get("review") === true;
   const max = m.has("max_history") ? Number(m.get("max_history")) : NaN;
   return {
-    state: rows.length === 0 ? "unknown" : m.get("enabled") === false ? "off" : "on",
+    state: rows.length === 0 ? "unknown" : m.get("enabled") === false && !review ? "off" : "on",
+    review,
     model: str("model"),
     maxHistory: Number.isFinite(max) ? max : null,
     handoffEmployeeId: str("handoff_employee_id"),

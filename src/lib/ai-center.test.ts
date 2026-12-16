@@ -210,7 +210,7 @@ describe("الإعدادات والصفحات", () => {
   });
   it("القيم والتاريخ الأحدث، ومفتاح غير معروف لا يخرج", () => {
     const c = parseSettings([row("model", "claude-sonnet-5-5"), row("max_history", 20), row("handoff_employee_id", ID), row("api_key", "sk-secret")]);
-    expect(c).toEqual({ state: "on", model: "claude-sonnet-5-5", maxHistory: 20, handoffEmployeeId: ID });
+    expect(c).toEqual({ state: "on", review: false, model: "claude-sonnet-5-5", maxHistory: 20, handoffEmployeeId: ID });
     expect(JSON.stringify(c)).not.toContain("secret");
   });
   it("الصفحة تردّ إن كانت فعّالة ولها رمز والوكيل يعمل", () => {

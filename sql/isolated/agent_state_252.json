@@ -1,0 +1,14 @@
+[
+  {"asked":"running","status":"running","mode":"autonomous","runtime_enabled":true},
+  {"asked":"running","status":"running","mode":"autonomous","runtime_enabled":true},
+  {"asked":"stopped","status":"stopped","mode":"autonomous","runtime_enabled":false},
+  {"asked":"stopped","status":"stopped","mode":"autonomous","runtime_enabled":false},
+  {"asked":"running","status":"running","mode":"supervised","runtime_enabled":false},
+  {"asked":"running","status":"running","mode":"supervised","runtime_enabled":false},
+  {"asked":"stopped","status":"stopped","mode":"supervised","runtime_enabled":false},
+  {"asked":"stopped","status":"stopped","mode":"supervised","runtime_enabled":false},
+  {"asked":"running","status":"running","mode":"manual","runtime_enabled":false},
+  {"asked":"running","status":"running","mode":"manual","runtime_enabled":false},
+  {"asked":"stopped","status":"stopped","mode":"manual","runtime_enabled":false},
+  {"asked":"stopped","status":"stopped","mode":"manual","runtime_enabled":false}
+]

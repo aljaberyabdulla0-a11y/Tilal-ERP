@@ -8,10 +8,12 @@ import { ErrorState } from "@/components/dashboard/states";
 import { ThreadControls } from "@/components/ai-center/controls";
 import { PendingArea, PendingForm, PendingLink } from "@/components/ai-center/pending-nav";
 import Conversation from "@/components/ai-center/conversation";
+import { ReplyBox } from "@/components/ai-center/reply-box";
 import { ConversationSkeleton, CustomerSkeleton, INBOX_GRID, PANE_GRID, ThreadListSkeleton, ThreadPaneSkeleton } from "@/components/ai-center/skeletons";
 import ScrollToLatest from "@/components/ai-center/scroll-to-latest";
 import ThreadList from "@/components/ai-center/thread-list";
-import { AiPageHead, AwaitingTag, ComingSoon, FilterChip, Icon, ThreadStatusTag, fullTime, listSep, platformLabel } from "@/components/ai-center/ui";
+import { AiPageHead, AwaitingTag, FilterChip, Icon, ThreadStatusTag, fullTime, listSep, platformLabel } from "@/components/ai-center/ui";
+import { replyLimit, replyWindowOpen } from "@/lib/ai-center-actions";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
 import {
@@ -19,11 +21,14 @@ import {
   toChatMessages, type InboxFilters, type PageRow, type SearchParams,
 } from "@/lib/ai-center";
 import { getCurrentUser } from "@/lib/auth";
-import { getActiveEmployees, getEmployeeNames, getInboxThreads, getLinkedCrm, getPages, getProjectNames, getSettings, getThread, getThreadMessages } from "@/lib/ai-center-server";
+import {
+  getActiveEmployees, getEmployeeNames, getInboxThreads, getLinkedCrm, getPages, getPendingDrafts, getProjectNames, getSettings, getThread, getThreadDraft,
+  getThreadMessages, getThreadsByIds,
+} from "@/lib/ai-center-server";
 
 // ============================================================
-// صندوق المحادثات — قراءةٌ، وإجراءات المحادثة المفتوحة (ThreadControls).
-// لا إرسال لزبون من هنا. الحالة كلّها في الرابط: المرشّحات والصفحة
+// صندوق المحادثات — قراءةٌ، وإجراءات المحادثة المفتوحة (ThreadControls)،
+// والردّ على الزبون: مسودّة الوكيل أو ردّ الموظف (ReplyBox). الحالة كلّها في الرابط: المرشّحات والصفحة
 // والمحادثة المفتوحة. على الجوال تظهر القائمة أو المحادثة، لا الاثنتان.
 //
 // الصفحة نفسها لا تنتظر شيئاً: القائمة والمحادثة وبطاقة العميل تبدأ معاً
@@ -63,6 +68,10 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
         </div>
       </PendingArea>
 
+      <PendingArea {...listSide}>
+        <Suspense fallback={null}><PendingDrafts f={f} locale={locale} /></Suspense>
+      </PendingArea>
+
       <div className={INBOX_GRID}>
         <PendingArea {...listSide} fallbacks={{ filter: list, query: list }}>
           <Suspense key={listKey} fallback={list}>
@@ -94,6 +103,27 @@ export default function AiInboxPage({ searchParams }: { searchParams: SearchPara
         </PendingArea>
       </div>
     </>
+  );
+}
+
+const DRAFT_LINKS = 8;
+
+/** الأقدم انتظاراً أولاً: الزبون ينتظر، ونافذة Meta تنتهي */
+async function PendingDrafts({ f, locale }: { f: InboxFilters; locale: Locale }) {
+  const x = aiText(locale);
+  const drafts = await getPendingDrafts(DRAFT_LINKS + 1);
+  if (drafts.length === 0) return null;
+  const threads = new Map((await getThreadsByIds(drafts.map((d) => d.thread_id))).data.map((t) => [t.id, t]));
+  return (
+    <nav aria-label={x.reply.pending} className="mb-4 flex flex-wrap items-center gap-2 rounded-md bg-warning-50 px-4 py-3 text-[13px]">
+      <span className="flex items-center gap-1.5 font-semibold text-warning-700"><Icon name="approval" className="text-[17px]" />{x.reply.pending}</span>
+      {drafts.slice(0, DRAFT_LINKS).map((d) => (
+        <PendingLink key={d.id} href={inboxHref(f, { threadId: d.thread_id })} kind="thread" className="dash-focus rounded-full bg-surface px-3 py-1 font-semibold text-ink hover:underline">
+          <bdi>{threads.get(d.thread_id)?.user_name || x.inbox.unnamed}</bdi>
+        </PendingLink>
+      ))}
+      {drafts.length > DRAFT_LINKS && <span className="text-ink-secondary">+</span>}
+    </nav>
   );
 }
 
@@ -176,8 +206,8 @@ function InboxPager({ f, total, shown, locale }: { f: InboxFilters; total: numbe
 async function ConversationPane({ id, locale, now }: { id: string; locale: Locale; now: Date }) {
   const x = aiText(locale);
   const i = x.inbox;
-  const [thread, messages, pages, settings, user, people] = await Promise.all([
-    getThread(id), getThreadMessages(id), getPages(), getSettings(), getCurrentUser(), getActiveEmployees(),
+  const [thread, messages, pages, settings, user, people, draft] = await Promise.all([
+    getThread(id), getThreadMessages(id), getPages(), getSettings(), getCurrentUser(), getActiveEmployees(), getThreadDraft(id),
   ]);
   if (thread.error) return <ErrorState detail={thread.error} />;
   if (!thread.data) return <div className="dash-card"><EmptyState icon="search_off" title={i.notFound} hint={i.notFoundHint} /></div>;
@@ -206,9 +236,11 @@ async function ConversationPane({ id, locale, now }: { id: string; locale: Local
         )}
       <div className="border-t border-line px-4 py-3">
         {t.status === "closed" && waiting && <p className="mb-3 text-[13px] font-medium text-danger-700">{i.wroteAfterClose}</p>}
+        <ReplyBox key={t.id} threadId={t.id} status={t.status} draft={draft && { id: draft.id, body: draft.body, error: draft.error }}
+          stale={!!draft && !!t.last_user_msg_at && new Date(t.last_user_msg_at) > new Date(draft.created_at)}
+          windowOpen={replyWindowOpen(t.last_user_msg_at, now)} limit={replyLimit(t.platform)} locale={locale} />
         <ThreadControls threadId={t.id} status={t.status} mine={!!user && t.taken_over_by === user.id} assignedId={t.assigned_employee_id ?? null}
           agentStopped={agent === "off"} people={people} locale={locale} />
-        <ComingSoon className="mt-3" label={i.send} locale={locale} items={[{ icon: "send", label: i.send }]} />
       </div>
     </section>
   );

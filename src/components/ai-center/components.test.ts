@@ -2,12 +2,15 @@ import { createElement as h } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import ActivityList from "./activity-list";
-import { AgentSwitch, ConfirmDialog, ThreadControls } from "./controls";
+import { AddPage } from "./add-page";
+import { AgentSwitch, ConfirmDialog, PageSwitch, ThreadControls } from "./controls";
 import Conversation from "./conversation";
+import { PageInstructions } from "./page-instructions";
 import { PendingArea, PendingBar, PendingContext, PendingForm, PendingLink, type PendingKind } from "./pending-nav";
 import { ActivitySkeleton, ThreadListSkeleton, ThreadPaneSkeleton } from "./skeletons";
 import ThreadList from "./thread-list";
-import { AgentStateTag, ComingSoon, ThreadStatusTag } from "./ui";
+import { ReplyBox } from "./reply-box";
+import { AgentStateTag, ThreadStatusTag } from "./ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import { buildActivity, toChatMessages, type MessageRow, type ThreadRow } from "@/lib/ai-center";
 
@@ -17,7 +20,7 @@ vi.mock("next/link", () => ({
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {} }) }));
 // الأزرار هنا تُرسم فقط. نداء أي إجراء من هذا الملفّ خطأ.
-const server = vi.hoisted(() => { const fail = () => { throw new Error("نداء إجراء أثناء الرسم"); }; return { setAgentState: fail, takeOverThread: fail, releaseThread: fail, assignThread: fail, closeThread: fail }; });
+const server = vi.hoisted(() => { const fail = () => { throw new Error("نداء إجراء أثناء الرسم"); }; return { setAgentState: fail, setPageInstructions: fail, setAgentMode: fail, setPageActive: fail, addPage: fail, sendReply: fail, rejectDraft: fail, takeOverThread: fail, releaseThread: fail, assignThread: fail, closeThread: fail }; });
 vi.mock("@/app/dashboard/ai/actions", () => server);
 
 const NOW = new Date("2026-12-16T12:00:00Z");
@@ -30,23 +33,6 @@ const m = (p: Partial<MessageRow>): MessageRow => ({
   id: "m", thread_id: "t1", direction: "in", body: "x", tool_calls: null, model: null, tokens_in: null, tokens_out: null, created_at: ago(30), ...p,
 });
 const brands = new Map([["100", "صفحة اختبار"]]);
-
-describe("ComingSoon", () => {
-  it.each(["ar", "en"] as const)("%s: أزرار معطّلة بلا رابط ولا نموذج ولا معالج، والعبارة ظاهرة", (locale) => {
-    const html = render(h(ComingSoon, { locale, label: "L", items: [{ icon: "a", label: "واحد" }, { icon: "b", label: "اثنان" }] }));
-    expect(html.match(/<button/g)).toHaveLength(2);
-    expect(html.match(/disabled=""/g)).toHaveLength(2);
-    expect(html).not.toMatch(/<a |<form|onclick|href=/i);
-    expect(html).toContain(`>${aiText(locale).soon}</p>`);
-    // اسم كل زرٍّ عند قارئ الشاشة يبدأ بفعله هو
-    expect(html).toContain(`aria-label="واحد (${aiText(locale).soon})"`);
-    expect(html).toContain(`aria-label="اثنان (${aiText(locale).soon})"`);
-    expect(html).not.toContain("title=");
-  });
-  it("العبارة العربية كما طُلبت", () => {
-    expect(aiText("ar").soon).toBe("قريباً — غير متاح في هذه المرحلة");
-  });
-});
 
 describe("أزرار التحكّم", () => {
   const controls = (p: Partial<Parameters<typeof ThreadControls>[0]> = {}, locale: "ar" | "en" = "ar") =>
@@ -62,9 +48,27 @@ describe("أزرار التحكّم", () => {
     expect(buttons(controls({ status: "new_state" }))).toEqual([]);
   });
   it("زرٌّ واحد: إيقاف حين يعمل، وتشغيل حين يتوقّف", () => {
-    const sw = (running: boolean) => buttons(render(h(AgentSwitch, { agentId: "a", running, locale: "ar" })));
+    const sw = (running: boolean) => buttons(render(h(AgentSwitch, { agentId: "a", running, mode: "autonomous", canMode: false, locale: "ar" })));
     expect(sw(true)).toEqual([act.stop.label]);
     expect(sw(false)).toEqual([act.start.label]);
+  });
+  it("زرّ الوضع لمن يملكه وحده، ويعرض الوضع الآخر", () => {
+    const sw = (mode: string) => buttons(render(h(AgentSwitch, { agentId: "a", running: true, mode, canMode: true, locale: "ar" })));
+    expect(sw("autonomous")).toEqual([act.stop.label, act.modeReview.label]);
+    expect(sw("manual")).toEqual([act.stop.label, act.modeReview.label]);
+    expect(sw("supervised")).toEqual([act.stop.label, act.modeAuto.label]);
+  });
+  it("ما يجعل الوكيل يرسل بلا مراجعة يطلب إقراراً، وما لا يرسل لا يطلبه", () => {
+    for (const k of ["start", "modeAuto", "pageOn"] as const) expect(act[k].ack, k).toBeTruthy();
+    for (const k of ["startReview", "modeReview", "pageOff"] as const) expect(act[k].ack, k).toBeUndefined();
+  });
+  it("الصفحة: تفعيل أو تعطيل", () => {
+    const sw = (active: boolean) => buttons(render(h(PageSwitch, { pageId: "100000000000001", active, agent: "off", locale: "ar" })));
+    expect(sw(true)).toEqual([act.pageOff.label]);
+    expect(sw(false)).toEqual([act.pageOn.label]);
+  });
+  it("إضافة صفحة: زرّ واحد يفتح النموذج", () => {
+    expect(buttons(render(h(AddPage, { integrations: [], projects: [], people: [], locale: "ar" })))).toEqual([aiText("ar").addPage.action.label]);
   });
   it("قبل النقر: لا نافذة ولا نموذج، وكل زرّ يُعلن أنه يفتح تأكيداً", () => {
     const html = controls();
@@ -103,6 +107,64 @@ describe("أزرار التحكّم", () => {
       expect(act.errors[k], k).toMatch(/[\u0600-\u06FF]/);
       expect(aiText("en").act.errors[k], k).toMatch(/^[^\u0600-\u06FF]+$/);
     }
+  });
+});
+
+describe("تعليمات الصفحة", () => {
+  const view = (saved: string | null, locale: "ar" | "en" = "ar") => render(h(PageInstructions, { pageId: "100000000000001", saved, replying: false, locale }));
+  it("قبل التعديل: النصّ المحفوظ وزرّ التعديل، بلا محرّر ولا نافذة", () => {
+    const html = view("# أسلوب\n- سطر");
+    for (const s of ["تعليمات الصفحة", "# أسلوب\n- سطر", "تعديل التعليمات"]) expect(html).toContain(s);
+    expect(html).not.toMatch(/<textarea|<dialog|<form/);
+  });
+  it("بلا تعليمات: يقول ذلك ويعرض الإضافة", () => {
+    const html = view(null);
+    expect(html).toContain(aiText("ar").instructions.none);
+    expect(html).toContain(aiText("ar").instructions.add);
+    expect(html).not.toContain("<details");
+  });
+  it("بالإنجليزية بلا نصّ عربي", () => {
+    for (const s of ["Friendly", null]) expect(view(s, "en")).not.toMatch(/[\u0600-\u06FF]/);
+  });
+});
+
+describe("الردّ على الزبون", () => {
+  const draft = { id: "d1", body: "أهلاً بك", error: null };
+  const box = (p: Partial<Parameters<typeof ReplyBox>[0]> = {}) =>
+    render(h(ReplyBox, { threadId: "t1", status: "bot", draft: null, stale: false, windowOpen: true, limit: 2000, locale: "ar", ...p }));
+  const r = aiText("ar").reply;
+  it("مسودّة: نصّها قابل للتعديل، مع الموافقة والرفض", () => {
+    const html = box({ draft });
+    for (const s of ["أهلاً بك</textarea>", r.draftTitle, r.approve, r.reject]) expect(html).toContain(s);
+    expect(html).not.toContain(r.stale);
+    expect(box({ draft, stale: true })).toContain(r.stale);
+    expect(box({ draft: { ...draft, error: "Meta 400: x" } })).toContain("Meta 400: x");
+  });
+  it("محادثة بيد موظف: يكتب ويرسل، والزرّ معطّل والنصّ فارغ", () => {
+    const html = box({ status: "human" });
+    expect(html).toContain("<textarea");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>.*أرسل/);
+    expect(html).not.toContain(r.reject);
+  });
+  it("بيد الوكيل بلا مسودّة: استلم أولاً، بلا محرّر ولا زرّ", () => {
+    const html = box();
+    expect(html).toContain(r.takeFirst);
+    expect(html).not.toMatch(/<textarea|<button/);
+  });
+  it("بعد 24 ساعة: لا إرسال، والمسودّة تُرفض فقط", () => {
+    const html = box({ draft, windowOpen: false });
+    expect(html).toContain(r.windowClosed);
+    expect(html).toContain(r.reject);
+    expect(html).not.toContain(r.approve);
+    expect(html).not.toContain(r.draftHint);
+    expect(box({ status: "human", windowOpen: false })).not.toMatch(/<textarea|<button/);
+  });
+  it("أطول من حدّ القناة: الإرسال معطّل", () => {
+    expect(box({ draft: { ...draft, body: "ا".repeat(1001) }, limit: 1000 })).toMatch(/<button[^>]*disabled=""[^>]*>.*وافق وأرسل/);
+  });
+  it("منتهية: لا شيء", () => expect(box({ status: "closed", draft })).toBe(""));
+  it("بالإنجليزية بلا نصّ عربي", () => {
+    for (const p of [{}, { status: "human" }, { draft: { ...draft, body: "Hi" } }, { windowOpen: false }]) expect(box({ ...p, locale: "en" })).not.toMatch(/[\u0600-\u06FF]/);
   });
 });
 

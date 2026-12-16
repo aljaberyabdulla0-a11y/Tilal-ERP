@@ -99,38 +99,6 @@ export function platformLabel(platform: string, locale: Locale): string {
   return aiText(locale).platform[platform] ?? platform;
 }
 
-/**
- * تحكّم مستقبلي: أزرار معطّلة حقيقةً (disabled) بلا معالج ولا رابط ولا نموذج،
- * فلا طلب شبكة يخرج منها مهما نُقرت.
- */
-export function ComingSoon({ label, items, locale, className = "" }: {
-  label: string; items: { icon: string; label: string }[]; locale: Locale; className?: string;
-}) {
-  const soon = aiText(locale).soon;
-  return (
-    <div role="group" aria-label={label} className={className}>
-      {/* pe-12 على الجوال: عمود الزرّ العائم يبقى خالياً بجانب النصّ والأزرار */}
-      <p className="mb-2 flex items-center gap-1.5 pe-12 text-xs font-semibold text-ink-secondary lg:pe-0">
-        <Icon name="lock_clock" className="text-[16px]" />
-        {soon}
-      </p>
-      <div className="flex flex-wrap gap-2 pe-12 lg:pe-0">
-        {items.map((i) => (
-          <button
-            key={i.label}
-            type="button"
-            disabled
-            aria-label={`${i.label} (${soon})`}
-            className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-md border border-dashed border-line-strong bg-surface-subtle px-3 text-[13px] font-medium text-ink-muted"
-          >
-            <Icon name={i.icon} className="text-[17px]" />
-            {i.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
 
 /** حبّة تصفية — رابطٌ لا زرّ: الحالة كلّها في العنوان، فيُشارَك ويُرجَع إليه */
 export function FilterChip({ href, active, children }: { href: string; active: boolean; children: React.ReactNode }) {

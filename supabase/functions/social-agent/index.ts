@@ -19,6 +19,8 @@
 //     Agent reply in the same thread is ignored (it is not an employee taking over).
 //   • The Agent answers only from the project knowledge bank (agent_project_knowledge, sql/247; social_agent_kb
 //     until 247 is applied). What isn't there ⇒ it says the team will clarify and asks for the number.
+//   • Approval mode (sql/252, settings.review): the reply is saved as a draft (ai_draft_save) and social-agent-reply
+//     sends it after an employee approves. save_lead and handoff_to_human still run at once.
 //   • The customer sends several messages in a row: we wait a few seconds; if a newer message arrives, its call is the one that replies.
 //   • Meta resends events: external_mid is unique so the message isn't processed twice.
 //   • Errors don't stop the response (200 always after the signature) — they're logged in mkt_event_errors source 'social-agent'.
@@ -218,7 +220,10 @@ async function handleEvent(admin: SupabaseClient, platform: Platform, entryId: s
 
   if (thread.status !== "bot") return;
   const settings = await loadSettings(admin);
-  if (settings.enabled === false) return;
+  // sql/252: review = write a draft for an employee to approve, send nothing. enabled is kept false with it, so an
+  // older version of this function (which does not know review) stays silent instead of sending unapproved replies.
+  const review = settings.enabled === false && settings.review === true;
+  if (settings.enabled === false && !review) return;
 
   // Debounce: if a newer message arrives in the meantime, its call replies to everything
   await sleep(DEBOUNCE_MS);
@@ -239,7 +244,7 @@ async function handleEvent(admin: SupabaseClient, platform: Platform, entryId: s
     }
   }
 
-  await respond(admin, page, fresh as Thread, settings);
+  await respond(admin, page, fresh as Thread, settings, review);
 }
 
 // An echo is ours if its text is part of an Agent reply saved in this thread in the last few minutes.
@@ -257,7 +262,7 @@ async function isOwnReply(admin: SupabaseClient, threadId: string, text: string)
 }
 
 // ============================================================ Claude
-async function respond(admin: SupabaseClient, page: Page, thread: Thread, settings: Record<string, unknown>) {
+async function respond(admin: SupabaseClient, page: Page, thread: Thread, settings: Record<string, unknown>, review = false) {
   const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY غير مضبوط");
 
@@ -307,6 +312,14 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
   const text = finalReply(reply, (latestOut as { body: string } | null)?.body ?? history.lastOut);
   if (!text) return;
   reply = text;
+  if (review) {
+    const { error } = await admin.rpc("ai_draft_save", {
+      p_thread: thread.id, p_body: reply, p_model: model,
+      p_tools: toolLog.length ? toolLog : null, p_tokens_in: tokensIn, p_tokens_out: tokensOut,
+    });
+    if (error) throw new Error(`حفظ المسودّة: ${error.message}`);
+    return;
+  }
   await sendText(admin, page, thread, reply);
   await admin.from("social_agent_messages").insert({
     thread_id: thread.id, direction: "out", body: reply, model,

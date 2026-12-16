@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { assignThread, closeThread, releaseThread, setAgentState, takeOverThread } from "@/app/dashboard/ai/actions";
+import { assignThread, closeThread, releaseThread, setAgentMode, setAgentState, setPageActive, takeOverThread } from "@/app/dashboard/ai/actions";
 import { threadActions, type ActionResult, type ThreadAction } from "@/lib/ai-center-actions";
 import { aiText, type ActionText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
@@ -13,7 +13,7 @@ import { Icon } from "./ui";
 // للنتيجة هنا، والصفحة تتحدّث مع ردّ الإجراء نفسه.
 // ============================================================
 
-type Item = {
+export type Item = {
   key: string;
   icon: string;
   text: ActionText;
@@ -25,8 +25,8 @@ type Item = {
   run: () => Promise<ActionResult>;
 };
 
-const BTN = "dash-focus inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
-const PLAIN = `${BTN} border border-line-strong bg-surface text-ink hover:bg-surface-subtle`;
+export const BTN = "dash-focus inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
+export const PLAIN = `${BTN} border border-line-strong bg-surface text-ink hover:bg-surface-subtle`;
 
 export function ActionBar({ label, items, locale }: { label: string; items: Item[]; locale: Locale }) {
   const a = aiText(locale).act;
@@ -116,12 +116,30 @@ export function ConfirmDialog({ item, busy, locale, onCancel, onConfirm }: {
   );
 }
 
-export function AgentSwitch({ agentId, running, locale }: { agentId: string; running: boolean; locale: Locale }) {
+/** mode كما في ai_agents. canMode: من يملك تغيير الوضع (ai_agents:manage) */
+export function AgentSwitch({ agentId, running, mode, canMode, locale }: { agentId: string; running: boolean; mode: string; canMode: boolean; locale: Locale }) {
+  const a = aiText(locale).act;
+  const review = mode === "supervised";
+  const items: Item[] = [running
+    ? { key: "stop", icon: "stop_circle", text: a.stop, tone: "danger", run: () => setAgentState(agentId, "stopped") }
+    : { key: "start", icon: "play_circle", text: review ? a.startReview : a.start, run: () => setAgentState(agentId, "running") }];
+  if (canMode) {
+    const idle = running ? [] : [a.modeIdle];
+    items.push(review
+      // الإقرار حين يبدأ الإرسال بلا موافقة من هذه النقرة نفسها
+      ? { key: "auto", icon: "smart_toy", text: running ? a.modeAuto : { ...a.modeAuto, ack: undefined }, extra: idle, run: () => setAgentMode(agentId, "autonomous") }
+      : { key: "review", icon: "approval", text: a.modeReview, extra: idle, run: () => setAgentMode(agentId, "supervised") });
+  }
+  return <ActionBar label={a.agentGroup} locale={locale} items={items} />;
+}
+
+/** agent: هل يعمل الوكيل الآن، وكيف. تفعيل صفحةٍ وهو يردّ تلقائياً = ردٌّ على زبائنها فوراً */
+export function PageSwitch({ pageId, active, agent, locale }: { pageId: string; active: boolean; agent: "auto" | "review" | "off"; locale: Locale }) {
   const a = aiText(locale).act;
   return (
-    <ActionBar label={a.agentGroup} locale={locale} items={[running
-      ? { key: "stop", icon: "stop_circle", text: a.stop, tone: "danger", run: () => setAgentState(agentId, "stopped") }
-      : { key: "start", icon: "play_circle", text: a.start, run: () => setAgentState(agentId, "running") }]} />
+    <ActionBar label={a.pageGroup} locale={locale} items={[active
+      ? { key: "off", icon: "toggle_off", text: a.pageOff, tone: "danger", run: () => setPageActive(pageId, false) }
+      : { key: "on", icon: "toggle_on", text: agent === "auto" ? a.pageOn : { ...a.pageOn, ack: undefined }, extra: [a.pageOnWhen[agent]], run: () => setPageActive(pageId, true) }]} />
   );
 }
 

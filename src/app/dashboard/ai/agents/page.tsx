@@ -1,34 +1,42 @@
+import Link from "next/link";
 import { getI18n } from "@/lib/i18n/server";
 import { fill, fmtNumber } from "@/lib/dashboard/format";
 import { Card, DashboardSection, EmptyState } from "@/components/dashboard/ui";
 import { ErrorState } from "@/components/dashboard/states";
-import { AgentSwitch } from "@/components/ai-center/controls";
-import { AgentStateTag, AiPageHead, ComingSoon, Icon, When, listSep } from "@/components/ai-center/ui";
+import { AddPage } from "@/components/ai-center/add-page";
+import { AgentSwitch, PageSwitch } from "@/components/ai-center/controls";
+import { PageInstructions } from "@/components/ai-center/page-instructions";
+import { AgentStateTag, AiPageHead, Icon, When, listSep } from "@/components/ai-center/ui";
 import { aiText } from "@/lib/ai-center-i18n";
 import type { Locale } from "@/lib/i18n/config";
 import { lastAgentReplyAt, pageIssues, pageReplying, parseSettings, threadsPerPage, type AgentState, type PageRow } from "@/lib/ai-center";
-import { SUMMARY_LIMIT, canSwitchAgent, getAgentId, getEmployeeNames, getPages, getProjectNames, getRecentThreads, getSettings } from "@/lib/ai-center-server";
+import {
+  SUMMARY_LIMIT, canManageAgent, canSwitchAgent, getActiveEmployees, getActiveProjects, getAgent, getEmployeeNames, getPageIntegrations, getPages, getProjectNames,
+  getRecentThreads, getSettings,
+} from "@/lib/ai-center-server";
 
-// حالة الوكيل والصفحات المعرّفة — كما هي في القاعدة الآن. يُغيَّر منها هنا
-// التشغيل والإيقاف وحدهما، لمن تسمح له القاعدة.
+// حالة الوكيل والصفحات المعرّفة — كما هي في القاعدة الآن. يُغيَّر منها هنا،
+// لمن تسمح له القاعدة: التشغيل ووضع الردّ، وتعليمات كل صفحة، وإضافتها وتفعيلها.
 export default async function AiAgentsPage() {
   const { locale } = getI18n();
   const x = aiText(locale);
   const a = x.agent;
   const now = new Date();
-  const [settings, pages, threads, agentId, canSwitch] = await Promise.all([
-    getSettings(), getPages(), getRecentThreads(), getAgentId(), canSwitchAgent(),
+  const [settings, pages, threads, agent, canSwitch, canMode] = await Promise.all([
+    getSettings(), getPages(), getRecentThreads(), getAgent(), canSwitchAgent(), canManageAgent(),
   ]);
   const config = parseSettings(settings.data);
-  const [projects, employees] = await Promise.all([
+  const registered = new Set(pages.data.map((p) => p.page_id));
+  const [projects, employees, integrations, activeProjects, people] = await Promise.all([
     getProjectNames(pages.data.flatMap((p) => [...(p.project_ids ?? []), p.default_project_id])),
     getEmployeeNames([config.handoffEmployeeId, ...pages.data.map((p) => p.assign_to)]),
+    canSwitch ? getPageIntegrations() : [], canSwitch ? getActiveProjects() : [], canSwitch ? getActiveEmployees() : [],
   ]);
   const lastReply = lastAgentReplyAt(threads.data);
   const perPage = threadsPerPage(threads.data);
-  const c = a.controlItems;
+  const free = integrations.filter((i) => !registered.has(i.pageId));
   const [heading, hint] = {
-    on: [a.stateOn, a.stateOnHint], off: [a.stateOff, a.stateOffHint], unknown: [a.stateUnknown, a.stateUnknownHint],
+    on: config.review ? [a.stateReview, a.stateReviewHint] : [a.stateOn, a.stateOnHint], off: [a.stateOff, a.stateOffHint], unknown: [a.stateUnknown, a.stateUnknownHint],
   }[config.state];
 
   return (
@@ -46,7 +54,8 @@ export default async function AiAgentsPage() {
               <AgentStateTag state={config.state} labels={a} />
             </div>
             {config.state !== "unknown" && (
-              <dl className="mt-4 grid gap-4 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-4">
+              <dl className="mt-4 grid gap-4 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-5">
+                <Fact label={a.mode}>{(agent && a.modes[agent.mode]) ?? a.unknown}</Fact>
                 <Fact label={a.model}>{config.model ? <bdi dir="ltr">{config.model}</bdi> : a.notSet}</Fact>
                 <Fact label={a.history}>{config.maxHistory === null ? a.notSet : fmtNumber(config.maxHistory, locale)}</Fact>
                 <Fact label={a.handoffEmployee}>{config.handoffEmployeeId ? <bdi>{employees.get(config.handoffEmployeeId) ?? a.nameHidden}</bdi> : a.notSet}</Fact>
@@ -55,13 +64,16 @@ export default async function AiAgentsPage() {
             )}
             {config.state !== "unknown" && (
               <div className="mt-5 border-t border-line pt-4">
-                {canSwitch && agentId ? <AgentSwitch agentId={agentId} running={config.state === "on"} locale={locale} />
+                {canSwitch && agent ? <AgentSwitch agentId={agent.id} running={config.state === "on"} mode={agent.mode} canMode={canMode} locale={locale} />
                   : <p className="text-[13px] text-ink-secondary">{canSwitch ? x.act.agentUnavailable : x.act.agentForbidden}</p>}
               </div>
             )}
-            <ComingSoon className="mt-5 border-t border-line pt-4" label={a.controls} locale={locale} items={[
-              { icon: "approval", label: c.mode }, { icon: "edit_note", label: c.instructions }, { icon: "menu_book", label: c.knowledge }, { icon: "add_circle", label: c.page },
-            ]} />
+            <div className="mt-5 border-t border-line pt-4">
+              <p className="text-[13px] text-ink-secondary">{a.knowledgeHint}</p>
+              <Link href="/dashboard/knowledge" prefetch={false} className="dash-focus mt-1 inline-flex items-center gap-1.5 rounded text-[13px] font-semibold text-brand-700 hover:underline">
+                <Icon name="menu_book" className="text-[17px]" />{a.knowledgeLink}
+              </Link>
+            </div>
           </Card>
         )}
       </DashboardSection>
@@ -72,9 +84,19 @@ export default async function AiAgentsPage() {
         ) : (
           <div className="grid gap-4 xl:grid-cols-2">
             {pages.data.map((p) => (
-              <PageCard key={p.page_id} p={p} state={settings.error ? "unknown" : config.state} projects={projects} employees={employees}
+              <PageCard key={p.page_id} p={p} review={config.review} canSwitch={canSwitch} state={settings.error ? "unknown" : config.state} projects={projects} employees={employees}
                 conversations={threads.error ? null : perPage.get(p.page_id)?.total ?? 0} locale={locale} />
             ))}
+          </div>
+        )}
+        {canSwitch && !pages.error && (
+          <div className="mt-4">
+            {free.length > 0 ? <AddPage integrations={free} projects={activeProjects} people={people} locale={locale} /> : (
+              <p className="text-[13px] text-ink-secondary">
+                {x.addPage.noIntegration}{" "}
+                <Link href="/dashboard/marketing/integrations" prefetch={false} className="dash-focus rounded font-semibold text-brand-700 hover:underline">{x.addPage.openIntegrations}</Link>
+              </p>
+            )}
           </div>
         )}
         {!threads.error && threads.total > threads.data.length && (
@@ -94,8 +116,8 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-function PageCard({ p, state, projects, employees, conversations, locale }: {
-  p: PageRow; state: AgentState; projects: Map<string, string>; employees: Map<string, string>; conversations: number | null; locale: Locale;
+function PageCard({ p, state, review, canSwitch, projects, employees, conversations, locale }: {
+  p: PageRow; state: AgentState; review: boolean; canSwitch: boolean; projects: Map<string, string>; employees: Map<string, string>; conversations: number | null; locale: Locale;
 }) {
   const x = aiText(locale);
   const a = x.agent;
@@ -110,7 +132,7 @@ function PageCard({ p, state, projects, employees, conversations, locale }: {
     <Card>
       <div className="flex items-start justify-between gap-3">
         <h3 className="min-w-0 truncate text-base font-bold text-ink"><bdi>{p.brand_name}</bdi></h3>
-        <AgentStateTag state={replying} labels={{ on: a.pageOn, off: p.is_active ? a.pageOff : a.pageDisabled, unknown: a.unknown }} />
+        <AgentStateTag state={replying} labels={{ on: review ? a.pageReview : a.pageOn, off: p.is_active ? a.pageOff : a.pageDisabled, unknown: a.unknown }} />
       </div>
       {pageIssues(p).map((k) => (
         <p key={k} className={`mt-2 flex items-center gap-1.5 text-[13px] ${k === "no_integration" ? "font-semibold text-danger-700" : "text-ink-secondary"}`}>
@@ -127,11 +149,11 @@ function PageCard({ p, state, projects, employees, conversations, locale }: {
         </Fact>
         <Fact label={a.routing}>{p.assign_to ? <bdi>{employees.get(p.assign_to) ?? a.nameHidden}</bdi> : a.routingRules}</Fact>
       </dl>
-      {p.persona && (
-        <details className="mt-4 border-t border-line pt-3">
-          <summary className="dash-focus cursor-pointer rounded text-[13px] font-semibold text-brand-700">{a.persona}</summary>
-          <p dir="auto" className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-ink-secondary">{p.persona}</p>
-        </details>
+      <PageInstructions pageId={p.page_id} saved={p.persona} replying={replying === "on"} locale={locale} />
+      {canSwitch && (
+        <div className="mt-4 border-t border-line pt-4">
+          <PageSwitch pageId={p.page_id} active={p.is_active} agent={state !== "on" ? "off" : review ? "review" : "auto"} locale={locale} />
+        </div>
       )}
     </Card>
   );

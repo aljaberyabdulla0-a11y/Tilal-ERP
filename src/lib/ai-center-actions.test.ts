@@ -17,6 +17,16 @@ describe("describeDbError", () => {
     expect(messages.length).toBeGreaterThan(15);
     for (const m of messages) expect(describeDbError({ code: "P0001", message: m }), m).not.toBe("failed");
   });
+  it("249: الدوالّ الأربع تفحص الحساب قبل الصلاحية، ورفضها يظهر «لا تملك هذا الإجراء»", () => {
+    const fix = readFileSync(join(__dirname, "../../sql/249_ai_thread_active_account.sql"), "utf8").replace(/\r/g, "");
+    for (const fn of ["ai_thread_takeover", "ai_thread_release", "ai_thread_assign", "ai_thread_close"]) {
+      const body = new RegExp(`function public\\.${fn}\\([\\s\\S]*?\\nend \\$\\$;`).exec(fix)?.[0] ?? "";
+      expect(body.indexOf("my_account_active()"), fn).toBeGreaterThan(body.indexOf("auth.uid() is null"));
+      expect(body.indexOf("my_account_active()"), fn).toBeLessThan(body.indexOf("ai_conv_can('update')"));
+      const message = /my_account_active\(\)[\s\S]*?raise exception '([^']+)' using errcode = '42501'/.exec(body)?.[1] ?? "";
+      expect(describeDbError({ code: "42501", message }), fn).toBe("forbidden");
+    }
+  });
   it.each([
     [{ code: "55P03", message: "lock timeout" }, "busy"], [{ code: "57014", message: "x" }, "busy"], [{ code: "PGRST003", message: "x" }, "busy"],
     [{ code: "PGRST202", message: "x" }, "not_installed"], [{ code: "PGRST301", message: "JWT expired" }, "signed_out"],

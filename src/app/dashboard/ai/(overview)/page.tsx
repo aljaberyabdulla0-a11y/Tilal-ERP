@@ -65,7 +65,7 @@ export default async function AiOverviewPage() {
       <div className="mb-6 flex flex-wrap items-center gap-x-3 gap-y-2">
         <AgentStateTag state={config.state} labels={x.agent} />
         <p className="text-sm text-ink-secondary">
-          {settings.error ? x.agent.stateErrorHint : config.state === "on" ? x.agent.stateOnHint : config.state === "off" ? x.agent.stateOffHint : x.agent.stateUnknownHint}
+          {settings.error ? x.agent.stateErrorHint : config.state === "on" ? (config.review ? x.agent.stateReviewHint : x.agent.stateOnHint) : config.state === "off" ? x.agent.stateOffHint : x.agent.stateUnknownHint}
           {!threads.error && lastReply && <> {x.agent.lastReply}: <When iso={lastReply} locale={locale} now={now} />.</>}
         </p>
       </div>
@@ -103,7 +103,7 @@ export default async function AiOverviewPage() {
                   <li key={p.page_id} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
                     <p className="min-w-0 flex-1 truncate text-sm font-semibold text-ink"><bdi>{p.brand_name}</bdi></p>
                     {!threads.error && <span className="text-xs text-ink-secondary">{x.agent.conversations}: {fmtNumber(c?.total ?? 0, locale)}</span>}
-                    <AgentStateTag state={pageReplying(p, config.state)} labels={{ on: x.agent.pageOn, off: x.agent.pageOff, unknown: x.agent.unknown }} />
+                    <AgentStateTag state={pageReplying(p, config.state)} labels={{ on: config.review ? x.agent.pageReview : x.agent.pageOn, off: x.agent.pageOff, unknown: x.agent.unknown }} />
                   </li>
                 );
               })}

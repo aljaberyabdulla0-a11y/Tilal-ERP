@@ -157,27 +157,62 @@ export async function getActiveEmployees(): Promise<{ id: string; name: string }
 
 // ===== الوكيل والصلاحية (237) =====
 
-/** سجلّ الوكيل — لمعرّفه وحده. حالته تُقرأ من enabled: هو ما يقرؤه الوكيل فعلاً. */
-export async function getAgentId(): Promise<string | null> {
+/** سجلّ الوكيل: معرّفه ووضعه. حالته تُقرأ من enabled وreview: هما ما يقرؤه الوكيل فعلاً. */
+export async function getAgent(): Promise<{ id: string; mode: string } | null> {
   const supabase = await createClient();
-  const { data } = await supabase.from("ai_agents").select("id").eq("code", "social-main").maybeSingle();
-  return (data?.id as string | undefined) ?? null;
+  const { data } = await supabase.from("ai_agents").select("id, mode").eq("code", "social-main").maybeSingle();
+  return data ? { id: data.id as string, mode: data.mode as string } : null;
 }
 
 /**
- * من يُعرض له زرّ التشغيل والإيقاف: مرآة has_permission('ai_agents','update').
- * المدير، ثم ما يملكه رمز الدور في role_permissions. القاعدة تفحصه ثانيةً.
+ * مرآة has_permission('ai_agents', …): المدير، ثم ما يملكه رمز الدور في
+ * role_permissions. القاعدة تفحصه ثانيةً.
  */
-export const canSwitchAgent = cache(async (): Promise<boolean> => {
-  if (await isAdmin()) return true;
+const agentActions = cache(async (): Promise<string[]> => {
+  if (await isAdmin()) return ["read", "update", "manage"];
   const user = await getCurrentUser();
-  if (!user) return false;
+  if (!user) return [];
   const supabase = await createClient();
   const { data: me } = await supabase.from("profiles").select("role_code").eq("id", user.id).maybeSingle();
-  if (!me?.role_code) return false;
+  if (!me?.role_code) return [];
   const { data } = await supabase.from("role_permissions").select("actions").eq("role_code", me.role_code).eq("module", "ai_agents").maybeSingle();
-  return ((data?.actions ?? []) as string[]).includes("update");
+  return (data?.actions ?? []) as string[];
 });
+/** التشغيل والإيقاف، وإضافة الصفحات وتفعيلها */
+export const canSwitchAgent = async () => (await agentActions()).includes("update");
+/** تغيير وضع الردّ */
+export const canManageAgent = async () => (await agentActions()).includes("manage");
+
+// ===== إضافة صفحة (251) =====
+
+/** تكاملات Meta العادية ذات معرّف صفحة. من لا يقرأ التسويق يعود له صفر. */
+export async function getPageIntegrations(): Promise<{ id: string; name: string; pageId: string }[]> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("mkt_integrations").select("id, name, page_ref").eq("provider", "meta").eq("is_candidate", false).not("page_ref", "is", null).order("name");
+  return (data ?? []).map((i) => ({ id: i.id as string, name: i.name as string, pageId: String(i.page_ref).trim() }));
+}
+
+export async function getActiveProjects(): Promise<{ id: string; name: string }[]> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("projects").select("id, name").eq("status", "نشط").order("name");
+  return (data ?? []).map((p) => ({ id: p.id as string, name: p.name as string }));
+}
+
+// ===== المسودّات (252) — قبل تطبيقها يعود الخطأ فلا مسودّات =====
+
+export type Draft = { id: string; thread_id: string; body: string; error: string | null; created_at: string };
+
+export async function getPendingDrafts(limit: number): Promise<Draft[]> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("ai_replies").select("id, thread_id, body, error, created_at").eq("status", "pending").order("created_at").limit(limit);
+  return (data ?? []) as Draft[];
+}
+
+export async function getThreadDraft(threadId: string): Promise<Draft | null> {
+  const supabase = await createClient();
+  const { data } = await supabase.from("ai_replies").select("id, thread_id, body, error, created_at").eq("thread_id", threadId).eq("status", "pending").maybeSingle();
+  return (data as Draft | null) ?? null;
+}
 
 export type LinkedCrm = {
   client: { id: string; name: string; stage: string | null } | null;

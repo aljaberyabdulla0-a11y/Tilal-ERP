@@ -1,19 +1,19 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DB_MESSAGES, describeDbError, isUuid, threadActions, type ActionError } from "./ai-center-actions";
+import { DB_MESSAGES, MAX_INSTRUCTIONS, cleanInstructions, describeDbError, isPageId, isUuid, replyLimit, replyWindowOpen, threadActions, type ActionError } from "./ai-center-actions";
 import { aiText } from "./ai-center-i18n";
 
-const sql = readFileSync(join(__dirname, "../../sql/237_ai_foundation.sql"), "utf8").replace(/\r/g, "");
+const sql = ["237_ai_foundation", "250_ai_page_instructions", "251_ai_pages", "252_ai_replies"].map((f) => readFileSync(join(__dirname, `../../sql/${f}.sql`), "utf8").replace(/\r/g, "")).join("\n");
 
 describe("describeDbError", () => {
-  it("كل نصّ رفضٍ معروف مكتوبٌ فعلاً في 237", () => {
+  it("كل نصّ رفضٍ معروف مكتوبٌ فعلاً في 237 أو 250–252", () => {
     for (const [text] of DB_MESSAGES) expect(sql, text).toContain(`raise exception '${text}`);
   });
-  it("كل رفضٍ تكتبه الدوالّ الخمس له رمزٌ يخصّه، لا «لم يتمّ» عامّة", () => {
-    const bodies = ["ai_thread_takeover", "ai_thread_release", "ai_thread_assign", "ai_thread_close", "ai_agent_set_state"]
+  it("كل رفضٍ تكتبه الدوالّ المنادَاة له رمزٌ يخصّه، لا «لم يتمّ» عامّة", () => {
+    const bodies = ["ai_thread_takeover", "ai_thread_release", "ai_thread_assign", "ai_thread_close", "ai_agent_set_state", "ai_page_set_instructions", "ai_pages_guard", "ai_page_add", "ai_page_set_active", "ai_reply_claim", "ai_draft_reject", "ai_agent_set_mode"]
       .map((f) => new RegExp(`function public\\.${f}\\([\\s\\S]*?\\nend \\$\\$;`).exec(sql)?.[0] ?? "");
-    const messages = bodies.flatMap((b) => Array.from(b.matchAll(/raise exception '([^']+)'/g)).map((m) => m[1])).filter((m) => !m.startsWith("حالة غير معروفة"));
+    const messages = bodies.flatMap((b) => Array.from(b.matchAll(/raise exception '([^']+)'/g)).map((m) => m[1])).filter((m) => !/^(حالة غير معروفة|وضع غير معروف|الوضع المُراقَب)/.test(m));
     expect(messages.length).toBeGreaterThan(15);
     for (const m of messages) expect(describeDbError({ code: "P0001", message: m }), m).not.toBe("failed");
   });
@@ -29,7 +29,8 @@ describe("describeDbError", () => {
   });
   it.each([
     [{ code: "55P03", message: "lock timeout" }, "busy"], [{ code: "57014", message: "x" }, "busy"], [{ code: "PGRST003", message: "x" }, "busy"],
-    [{ code: "PGRST202", message: "x" }, "not_installed"], [{ code: "PGRST301", message: "JWT expired" }, "signed_out"],
+    [{ code: "PGRST202", message: "x" }, "not_installed"], [{ code: "PGRST301", message: "JWT expired" }, "signed_out"], [{ code: "0A000", message: "x" }, "not_installed"],
+    [{ code: "meta_refused", message: "Meta 400" }, "meta_refused"], [{ code: "meta_unknown", message: "x" }, "send_unknown"],
     [{ code: "42501", message: "permission denied" }, "forbidden"], [{ code: "XX000", message: "x" }, "failed"],
     [{ code: "", message: "TypeError: fetch failed" }, "unknown"], [{ message: "x" }, "unknown"],
   ] as [{ code?: string; message: string }, ActionError][])("%j ⇒ %s", (e, want) => expect(describeDbError(e)).toBe(want));
@@ -38,6 +39,27 @@ describe("describeDbError", () => {
 it("isUuid", () => {
   expect(isUuid("00000000-0000-4000-8000-000000000001")).toBe(true);
   for (const v of ["", "1", null, undefined, {}, "00000000-0000-4000-8000-000000000001'"]) expect(isUuid(v)).toBe(false);
+});
+
+it("isPageId: أرقام فقط", () => {
+  expect(isPageId("100000000000001")).toBe(true);
+  for (const v of ["", "123", "10000000000000x", " 100000000000001", "100000000000001\n", "1".repeat(31), 100000000000001, null, {}]) expect(isPageId(v), String(v)).toBe(false);
+});
+
+it("تعليمات الصفحة: الحدّ والتنظيف كما في القاعدة", () => {
+  expect(sql).toContain(`length(v_new) > ${MAX_INSTRUCTIONS} `);
+  expect(sql).toContain(`أطول من ${MAX_INSTRUCTIONS} حرف`);
+  expect(cleanInstructions("  \r\n# أ\r\n\r\n- ب \n")).toBe("# أ\n\n- ب");
+  expect(cleanInstructions(null)).toBe("");
+});
+
+it("الردّ: حدّ القناة والنافذة كما في ai_reply_claim", () => {
+  expect(sql).toContain(`case t.platform when 'instagram' then ${replyLimit("instagram")} else ${replyLimit("messenger")} end`);
+  expect(sql).toContain("interval '24 hours'");
+  const now = new Date("2026-12-16T12:00:00Z");
+  expect(replyWindowOpen("2026-12-15T12:00:01Z", now)).toBe(true);
+  expect(replyWindowOpen("2026-12-15T12:00:00Z", now)).toBe(false);
+  expect(replyWindowOpen(null, now)).toBe(false);
 });
 
 it("الإجراءات حسب الحالة", () => {

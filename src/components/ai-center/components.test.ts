@@ -1,0 +1,131 @@
+import { createElement as h } from "react";
+import { renderToStaticMarkup as render } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import ActivityList from "./activity-list";
+import Conversation from "./conversation";
+import { PendingArea, PendingBar, PendingContext, PendingForm, PendingLink, type PendingKind } from "./pending-nav";
+import { ActivitySkeleton, ThreadListSkeleton, ThreadPaneSkeleton } from "./skeletons";
+import ThreadList from "./thread-list";
+import { AgentStateTag, ComingSoon, ThreadStatusTag } from "./ui";
+import { aiText } from "@/lib/ai-center-i18n";
+import { buildActivity, toChatMessages, type MessageRow, type ThreadRow } from "@/lib/ai-center";
+
+vi.mock("next/link", () => ({
+  default: ({ href, children, prefetch, ...p }: { href: string; prefetch?: boolean; children: React.ReactNode }) =>
+    h("a", { href, "data-prefetch": String(prefetch), ...p }, children),
+}));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {} }) }));
+
+const NOW = new Date("2026-12-16T12:00:00Z");
+const ago = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
+const t: ThreadRow = {
+  id: "t1", platform: "instagram", page_id: "100", user_name: null, status: "bot", project_id: null, lead_intake_id: null,
+  client_id: null, last_user_msg_at: ago(30), last_bot_msg_at: null, handed_off_at: null, created_at: ago(40),
+};
+const m = (p: Partial<MessageRow>): MessageRow => ({
+  id: "m", thread_id: "t1", direction: "in", body: "x", tool_calls: null, model: null, tokens_in: null, tokens_out: null, created_at: ago(30), ...p,
+});
+const brands = new Map([["100", "صفحة اختبار"]]);
+
+describe("ComingSoon", () => {
+  it.each(["ar", "en"] as const)("%s: أزرار معطّلة بلا رابط ولا نموذج ولا معالج، والعبارة ظاهرة", (locale) => {
+    const html = render(h(ComingSoon, { locale, label: "L", items: [{ icon: "a", label: "واحد" }, { icon: "b", label: "اثنان" }] }));
+    expect(html.match(/<button/g)).toHaveLength(2);
+    expect(html.match(/disabled=""/g)).toHaveLength(2);
+    expect(html).not.toMatch(/<a |<form|onclick|href=/i);
+    expect(html).toContain(`>${aiText(locale).soon}</p>`);
+  });
+  it("العبارة العربية كما طُلبت", () => {
+    expect(aiText("ar").soon).toBe("قريباً — يتطلب تفعيل مرحلة الأساس");
+  });
+});
+
+describe("ThreadList", () => {
+  it("الاسم البديل والقناة والصفحة وبلا ردّ والرابط والتحديد", () => {
+    const html = render(h(ThreadList, { threads: [t], brands, hrefOf: (x) => `/go/${x.id}`, selectedId: "t1", locale: "ar", now: NOW, label: "L" }));
+    for (const s of ["زبون بلا اسم", "إنستغرام", "صفحة اختبار", "بلا ردّ من الوكيل", 'href="/go/t1"', 'aria-current="true"']) expect(html).toContain(s);
+  });
+  it("بالإنجليزية بلا نصّ عربي من الواجهة", () => {
+    const html = render(h(ThreadList, { threads: [{ ...t, user_name: "Test" }], brands: new Map([["100", "Page"]]), hrefOf: () => "/", locale: "en", now: NOW, label: "L" }));
+    expect(html).toContain("No agent reply");
+    expect(html).not.toMatch(/[\u0600-\u06FF]/);
+  });
+});
+
+describe("Conversation", () => {
+  const html = (locale: "ar" | "en", rows: MessageRow[]) => render(h(Conversation, { locale, messages: toChatMessages(rows) }));
+  it("يميّز المتحدّثين ويعرض نتيجة الأداة بلا مدخلاتها", () => {
+    const out = html("ar", [
+      m({ id: "3", direction: "out", model: "human", body: "ردّ موظف ما" }),
+      m({ id: "2", direction: "out", model: "claude", body: "ردّ", tool_calls: [{ name: "save_lead", input: { phone: "07700000000" }, error: true }] }),
+      m({ id: "1", body: "سؤال" }),
+    ]);
+    expect(out).toContain("حفظ الليد: لم ينجح");
+    expect(out).not.toContain("0770");
+    expect(out.indexOf("سؤال")).toBeLessThan(out.indexOf("ردّ موظف ما"));
+    expect(out).toContain("موظف");
+  });
+  it("نصّ الزبون يُهرَّب", () => {
+    expect(html("ar", [m({ body: "<img src=x onerror=alert(1)>" })])).not.toContain("<img");
+  });
+  it("المرفق بلغة الواجهة بلا تعليمة النموذج", () => {
+    const body = "[أرسل الزبون صورة — لا تستطيع فتحها؛ اطلب منه يكتب سؤاله]";
+    expect(html("en", [m({ body })])).toContain("The customer sent an attachment: image");
+    expect(html("ar", [m({ body })])).not.toContain("اطلب منه");
+  });
+});
+
+describe("التنقّل المرئي", () => {
+  const during = (kind: PendingKind | null, href: string | null, el: React.ReactElement) =>
+    render(h(PendingContext.Provider, { value: { kind, href, go: () => {} } }, el));
+  const area = h(PendingArea, { className: "base", classes: { thread: "hidden lg:block" }, fallbacks: { filter: "SKELETON" } }, "CONTENT");
+
+  it("PendingArea: الهيكل لنوعه وحده، والمحتوى يبقى لغيره", () => {
+    expect(during(null, null, area)).toBe('<div class="base">CONTENT</div>');
+    expect(during("filter", "/x", area)).toBe('<div class="base">SKELETON</div>');
+    expect(during("thread", "/x", area)).toBe('<div class="hidden lg:block">CONTENT</div>');
+    expect(render(area)).toBe('<div class="base">CONTENT</div>');
+  });
+
+  it("PendingLink: المنقور يصير المحدَّد فوراً، وتنقّلٌ من نوعٍ آخر لا يمسّ التحديد", () => {
+    const link = (href: string, active: boolean) => h(PendingLink, { href, kind: "filter", active, activeClassName: "ON", idleClassName: "OFF" }, "x");
+    expect(during("filter", "/b", link("/b", false))).toContain("ON");
+    expect(during("filter", "/b", link("/a", true))).toContain("OFF");
+    expect(during("query", "/c", link("/a", true))).toContain("ON");
+    expect(during(null, null, link("/a", true))).toContain('aria-current="true"');
+  });
+
+  it("بلا JavaScript: رابطٌ ونموذج GET عاديّان، وبلا جلب مسبق", () => {
+    const a = render(h(PendingLink, { href: "/a", kind: "thread" }, "x"));
+    expect(a).toContain('href="/a"');
+    expect(a).toContain('data-prefetch="false"');
+    expect(render(h(PendingForm, { action: "/a" }, "x"))).toBe('<form method="get" action="/a">x</form>');
+  });
+
+  it("PendingBar يُعلن التحميل أثناءه فقط", () => {
+    expect(during("back", "/x", h(PendingBar, { label: "جارٍ التحميل" }))).toContain("جارٍ التحميل");
+    expect(during(null, null, h(PendingBar, { label: "جارٍ التحميل" }))).not.toContain("جارٍ التحميل");
+  });
+
+  it("الهياكل تُعلن aria-busy ونصّاً لقارئ الشاشة", () => {
+    for (const S of [ThreadListSkeleton, ThreadPaneSkeleton, ActivitySkeleton]) {
+      const html = render(h(S, { label: "Loading" }));
+      expect(html).toContain('aria-busy="true"');
+      expect(html).toContain('<span class="sr-only">Loading</span>');
+    }
+  });
+});
+
+it("ActivityList يربط بالمحادثة ولا يعرض نصّ الرسالة", () => {
+  const events = buildActivity([m({ body: "كلام خاص", direction: "out", model: "claude-sonnet-5-5", tokens_in: 5, tokens_out: 5 })], [t], 10);
+  const html = render(h(ActivityList, { events, threads: new Map([["t1", t]]), brands, locale: "ar", now: NOW }));
+  expect(html).toContain("/dashboard/ai/inbox?thread=t1");
+  expect(html).toContain("ردّ الوكيل");
+  expect(html).not.toContain("كلام خاص");
+});
+
+it("الحالة نصٌّ لا لونٌ وحده، والقيمة غير المعروفة تظهر كما هي", () => {
+  expect(render(h(ThreadStatusTag, { status: "human", locale: "en" }))).toContain("With an employee");
+  expect(render(h(ThreadStatusTag, { status: "new_state", locale: "ar" }))).toContain("new_state");
+  expect(render(h(AgentStateTag, { state: "off", labels: aiText("ar").agent }))).toContain("متوقّف");
+});

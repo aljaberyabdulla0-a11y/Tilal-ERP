@@ -1,0 +1,136 @@
+import { cache } from "react";
+import { createClient } from "@/lib/supabase/server";
+import {
+  INBOX_PAGE_SIZE, THREAD_MESSAGES_LIMIT, likePattern,
+  type InboxFilters, type MessageRow, type PageRow, type SettingRow, type ThreadRow,
+} from "@/lib/ai-center";
+
+// ============================================================
+// قراءات مركز الذكاء الاصطناعي — select فقط، بجلسة المستخدم.
+//
+// RLS على جداول الوكيل: can_manage_lead_intake() (المدير ومدير المتابعة
+// ومدير التسويق). وبيانات الـCRM المرتبطة (العميل، الليد، المشروع) تحت
+// سياساتها هي: ما لا يراه المستخدم يعود غائباً فيُقال «غير متاح».
+//
+// • لا كتابة ولا rpc في هذا الملف (يحرسه ai-center-readonly.test.ts).
+// • الخطأ يُعاد ولا يُبتلع: «لا بيانات» و«تعذّرت القراءة» شيئان مختلفان.
+// • user_ref (معرّف الزبون عند Meta) لا يُطلب: لا حاجة للعرض به.
+// ============================================================
+
+const THREAD_COLS =
+  "id, platform, page_id, user_name, status, project_id, lead_intake_id, client_id, last_user_msg_at, last_bot_msg_at, handed_off_at, created_at";
+const MESSAGE_COLS = "id, thread_id, direction, body, tool_calls, model, tokens_in, tokens_out, created_at";
+const PAGE_COLS =
+  "page_id, ig_account_id, brand_name, persona, project_ids, default_project_id, integration_id, assign_to, is_active, created_at";
+
+export type Read<T> = { data: T; error: string | null };
+
+/** حدّ المحادثات التي تُحسب منها الأرقام. إن زاد العدد عنه تقول الواجهة ذلك. */
+export const SUMMARY_LIMIT = 1000;
+
+// cache(): أقسام الصفحة تُبثّ مستقلّةً وتسأل عن الشيء نفسه — يُجلب مرّةً للطلب
+export const getPages = cache(async (): Promise<Read<PageRow[]>> => {
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("social_agent_pages").select(PAGE_COLS).order("created_at");
+  return { data: (data ?? []) as PageRow[], error: error?.message ?? null };
+});
+
+export async function getSettings(): Promise<Read<SettingRow[]>> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("social_agent_settings").select("key, value, updated_at");
+  return { data: (data ?? []) as SettingRow[], error: error?.message ?? null };
+}
+
+/** أحدث المحادثات نشأةً مع العدد الكلّي الحقيقي. */
+export async function getRecentThreads(limit = SUMMARY_LIMIT): Promise<Read<ThreadRow[]> & { total: number }> {
+  const supabase = await createClient();
+  const { data, error, count } = await supabase
+    .from("social_agent_threads")
+    .select(THREAD_COLS, { count: "exact" })
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  return { data: (data ?? []) as ThreadRow[], total: count ?? data?.length ?? 0, error: error?.message ?? null };
+}
+
+export async function getInboxThreads(f: InboxFilters): Promise<Read<ThreadRow[]> & { total: number }> {
+  const supabase = await createClient();
+  let q = supabase.from("social_agent_threads").select(THREAD_COLS, { count: "exact" });
+  if (f.status) q = q.eq("status", f.status);
+  if (f.platform) q = q.eq("platform", f.platform);
+  if (f.pageId) q = q.eq("page_id", f.pageId);
+  if (f.q) q = q.ilike("user_name", likePattern(f.q));
+  const from = (f.page - 1) * INBOX_PAGE_SIZE;
+  const { data, error, count } = await q
+    .order("last_user_msg_at", { ascending: false, nullsFirst: false })
+    .order("id")
+    .range(from, from + INBOX_PAGE_SIZE - 1);
+  // صفحةٌ بعد الأخيرة (رابط قديم) ليست عطلاً
+  if (error?.code === "PGRST103") return { data: [], total: count ?? 0, error: null };
+  return { data: (data ?? []) as ThreadRow[], total: count ?? data?.length ?? 0, error: error?.message ?? null };
+}
+
+export const getThread = cache(async (id: string): Promise<Read<ThreadRow | null>> => {
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("social_agent_threads").select(THREAD_COLS).eq("id", id).maybeSingle();
+  return { data: (data as ThreadRow | null) ?? null, error: error?.message ?? null };
+});
+
+/** آخر الرسائل (الأحدث أولاً). truncated = في المحادثة أقدم منها. */
+export async function getThreadMessages(threadId: string): Promise<Read<MessageRow[]> & { truncated: boolean }> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("social_agent_messages")
+    .select(MESSAGE_COLS)
+    .eq("thread_id", threadId)
+    .order("created_at", { ascending: false })
+    .limit(THREAD_MESSAGES_LIMIT + 1);
+  const rows = (data ?? []) as MessageRow[];
+  return { data: rows.slice(0, THREAD_MESSAGES_LIMIT), truncated: rows.length > THREAD_MESSAGES_LIMIT, error: error?.message ?? null };
+}
+
+export async function getRecentMessages(limit: number): Promise<Read<MessageRow[]> & { truncated: boolean }> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("social_agent_messages")
+    .select(MESSAGE_COLS)
+    .order("created_at", { ascending: false })
+    .limit(limit + 1);
+  const rows = (data ?? []) as MessageRow[];
+  return { data: rows.slice(0, limit), truncated: rows.length > limit, error: error?.message ?? null };
+}
+
+export async function getThreadsByIds(ids: string[]): Promise<Read<ThreadRow[]>> {
+  if (ids.length === 0) return { data: [], error: null };
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("social_agent_threads").select(THREAD_COLS).in("id", ids);
+  return { data: (data ?? []) as ThreadRow[], error: error?.message ?? null };
+}
+
+// ===== بيانات الـCRM المرتبطة =====
+
+export async function getProjectNames(ids: (string | null)[]): Promise<Map<string, string>> {
+  const unique = Array.from(new Set(ids.filter((x): x is string => !!x)));
+  if (unique.length === 0) return new Map();
+  const supabase = await createClient();
+  const { data } = await supabase.from("projects").select("id, name").in("id", unique);
+  return new Map((data ?? []).map((p) => [p.id as string, p.name as string]));
+}
+
+export type LinkedCrm = {
+  client: { id: string; name: string; stage: string | null } | null;
+  intake: { id: string; status: string; received_at: string } | null;
+};
+
+export async function getLinkedCrm(t: ThreadRow): Promise<LinkedCrm> {
+  if (!t.client_id && !t.lead_intake_id) return { client: null, intake: null };
+  const supabase = await createClient();
+  const [client, intake] = await Promise.all([
+    t.client_id
+      ? supabase.from("clients").select("id, name, stage").eq("id", t.client_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+    t.lead_intake_id
+      ? supabase.from("crm_lead_intake").select("id, status, received_at").eq("id", t.lead_intake_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+  return { client: client.data as LinkedCrm["client"], intake: intake.data as LinkedCrm["intake"] };
+}

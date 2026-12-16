@@ -249,6 +249,14 @@ export const isMarketingManager = cache(async (): Promise<boolean> => {
   return (await getMyMktRole()) === "مدير التسويق";
 });
 
+// من يفتح مركز الذكاء الاصطناعي: جداول وكيل الرسائل تُقرأ بـ
+// can_manage_lead_intake() وحدها (sql/218 §10، وسياسات 235s و 235t).
+// ⚠️ تطابقها حرفياً: المدير، ومدير المتابعة، ومدير التسويق. توسيعها هنا
+//    وحدها يفتح شاشةً فارغة لمن لا تسمح له القاعدة.
+export const canManageLeadIntake = cache(async (): Promise<boolean> => {
+  return (await isFollowupManager()) || (await isMarketingManager());
+});
+
 // من يفتح نموذج «تعديل» العميل الكامل: المدير، ومدير التسويق على كل
 // الليدات (sql/212). نقل الملكية يبقى للإدارة — guard_client_owner.
 export const canEditAnyClient = cache(async (): Promise<boolean> => {

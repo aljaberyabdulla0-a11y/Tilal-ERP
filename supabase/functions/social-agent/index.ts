@@ -21,6 +21,9 @@
 //     until 247 is applied). What isn't there ⇒ it says the team will clarify and asks for the number.
 //   • Approval mode (sql/252, settings.review): the reply is saved as a draft (ai_draft_save) and social-agent-reply
 //     sends it after an employee approves. save_lead and handoff_to_human still run at once.
+//   • Claude takes seconds. The stop switch, the mode, the page and the conversation are read again right before
+//     sending or saving a draft (replyGate): stopped meanwhile ⇒ nothing; switched to approval ⇒ a draft.
+//   • Messenger and Instagram show Markdown marks as they are, so plainText removes them from every reply.
 //   • The customer sends several messages in a row: we wait a few seconds; if a newer message arrives, its call is the one that replies.
 //   • Meta resends events: external_mid is unique so the message isn't processed twice.
 //   • Errors don't stop the response (200 always after the signature) — they're logged in mkt_event_errors source 'social-agent'.
@@ -312,7 +315,11 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
   const text = finalReply(reply, (latestOut as { body: string } | null)?.body ?? history.lastOut);
   if (!text) return;
   reply = text;
-  if (review) {
+  // The slow steps come first (the page token is cached by this call), so the check is the last thing before Meta
+  if (!review) await pageToken(admin, page);
+  const gate = await replyGate(admin, page, thread, review);
+  if (gate === "none") return;
+  if (gate === "draft") {
     const { error } = await admin.rpc("ai_draft_save", {
       p_thread: thread.id, p_body: reply, p_model: model,
       p_tools: toolLog.length ? toolLog : null, p_tokens_in: tokensIn, p_tokens_out: tokensOut,
@@ -326,6 +333,31 @@ async function respond(admin: SupabaseClient, page: Page, thread: Thread, settin
     tool_calls: toolLog.length ? toolLog : null, tokens_in: tokensIn, tokens_out: tokensOut,
   });
   await admin.from("social_agent_threads").update({ last_bot_msg_at: new Date().toISOString() }).eq("id", thread.id);
+}
+
+/**
+ * What may happen to a finished reply NOW; `review` is the mode when the customer wrote. A reply that began as a
+ * draft stays a draft even if the Agent was switched to automatic meanwhile. A failed read throws: the caller logs
+ * it and nothing is sent — an unknown state is never read as «running».
+ */
+async function replyGate(admin: SupabaseClient, page: Page, thread: Thread, review: boolean): Promise<"send" | "draft" | "none"> {
+  const [settings, current, pageNow] = await Promise.all([
+    admin.from("social_agent_settings").select("key, value").in("key", ["enabled", "review"]),
+    admin.from("social_agent_threads").select("status, taken_over_by").eq("id", thread.id).single(),
+    admin.from("social_agent_pages").select("is_active").eq("page_id", page.page_id).single(),
+  ]);
+  const error = settings.error ?? current.error ?? pageNow.error;
+  if (error) throw new Error(`الفحص قبل الإرسال: ${error.message} — لم يُرسَل الردّ`);
+  if (!(pageNow.data as { is_active: boolean }).is_active) return "none";
+
+  // «human» is fine only when this very reply handed the conversation over: it carries the handoff sentence
+  const t = current.data as { status: Thread["status"]; taken_over_by: string | null };
+  const handedOver = thread.status === "human" && t.status === "human" && !t.taken_over_by;
+  if (t.status !== "bot" && !handedOver) return "none";
+
+  const value = new Map((settings.data as { key: string; value: unknown }[]).map((r) => [r.key, r.value]));
+  if (value.get("enabled") === false) return value.get("review") === true ? "draft" : "none";
+  return review ? "draft" : "send";
 }
 
 type ProjectRef = { id: string; name: string };
@@ -596,10 +628,29 @@ async function loadHistory(admin: SupabaseClient, threadId: string, max: number)
 
 /** What may be sent to the customer: null for NO_REPLY, an empty reply, or a repeat of the page's last message. */
 export function finalReply(reply: string, lastOut: string | null): string | null {
-  const text = reply.startsWith(STAFF_LABEL) ? reply.slice(STAFF_LABEL.length).trim() : reply.trim();
-  if (!text || text.includes(NO_REPLY)) return null;
-  if (lastOut && text === lastOut.trim()) return null;
+  if (reply.includes(NO_REPLY)) return null;
+  const text = plainText(reply.startsWith(STAFF_LABEL) ? reply.slice(STAFF_LABEL.length) : reply);
+  if (!text) return null;
+  if (lastOut && text === plainText(lastOut)) return null;
   return text;
+}
+
+/**
+ * Markdown as plain text. Only marks that are clearly formatting are removed: a hashtag, a multiplication (2*3),
+ * a masked number (0770***123), a footnote star and an underscore inside a name or a link stay as written.
+ */
+export function plainText(markdown: string): string {
+  return markdown.replace(/\r\n?/g, "\n")
+    .replace(/^[ \t]*```.*$/gm, "").replace(/`([^`\n]+)`/g, "$1")
+    .replace(/!?\[([^\]\n]*)\]\((https?:[^\s)]+)\)/g, (_, label: string, url: string) => !label.trim() || label.trim() === url ? url : `${label.trim()}: ${url}`)
+    .replace(/^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm, "")        // a horizontal rule
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "").replace(/^[ \t]*>[ \t]+(?!\d)/gm, "")
+    .replace(/^([ \t]*)[*+][ \t]+/gm, "$1- ")
+    .replace(/(?<![\d*])\*{2,}|\*{2,}(?![\d*])/g, "")             // bold, also when its pair is missing
+    .replace(/(?<![\p{L}\p{N}*=/?&])\*(?=[^\s*])([^*\n]*[^\s*])\*(?![\p{L}\p{N}*])/gu, "$1")
+    .replace(/(?<![\p{L}\p{N}_/@])__(?=\S)([^\n]*?\S)__(?![\p{L}\p{N}_])/gu, "$1")
+    .replace(/~~(?=\S)([^\n]*?\S)~~/g, "$1")
+    .replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 async function recentTranscript(admin: SupabaseClient, threadId: string): Promise<string> {
